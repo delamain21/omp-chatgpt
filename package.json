@@ -1,0 +1,51 @@
+{
+  "name": "omp-chatgpt",
+  "version": "0.1.0",
+  "description": "OMP plugin adding OpenAI's official Sign in with ChatGPT (SIWC / dynamic_agent_client) provider",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/delamain21/omp-chatgpt"
+  },
+  "homepage": "https://github.com/delamain21/omp-chatgpt",
+  "bugs": {
+    "url": "https://github.com/delamain21/omp-chatgpt/issues"
+  },
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "omp-plugin",
+    "omp-package",
+    "oh-my-pi",
+    "openai",
+    "chatgpt",
+    "siwc"
+  ],
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "scripts": {
+    "test": "bun test tests/siwc.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
