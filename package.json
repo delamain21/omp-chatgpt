@@ -1,6 +1,6 @@
 {
   "name": "omp-chatgpt",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OMP plugin adding OpenAI's official Sign in with ChatGPT (SIWC / dynamic_agent_client) provider",
   "license": "MIT",
   "repository": {

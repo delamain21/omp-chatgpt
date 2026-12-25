@@ -81,6 +81,8 @@ export async function startLoopbackServer(options: LoopbackOptions): Promise<Loo
     throw new SiwcAuthError("aborted", "Sign-in was cancelled.");
   }
   const { promise, resolve, reject } = Promise.withResolvers<LoopbackCallback>();
+  // close() can reject before waitForCallback() attaches a handler.
+  void promise.catch(() => {});
   let settled = false;
   let closed = false;
   let listening = false;
@@ -172,6 +174,13 @@ export async function startLoopbackServer(options: LoopbackOptions): Promise<Loo
     } catch {
       sendHtml(res, 500, renderPage("Sign-in error", "An unexpected error occurred in the local callback listener.", false));
     }
+  });
+
+  // Persistent listener: startup failures are surfaced through listen(), while
+  // runtime server errors reject the callback promise instead of escaping.
+  server.on("error", (error: Error) => {
+    if (!listening) return;
+    settleReject(error);
   });
 
   const listen = async (port: number): Promise<number> => {

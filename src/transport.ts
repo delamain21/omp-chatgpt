@@ -7,7 +7,13 @@
  * - retries subscription_unavailable responses with bounded backoff.
  */
 
-import { classifyHttpFailure, type ClassifiedError } from "./errors.js";
+import {
+  classifyHttpFailure,
+  DIAGNOSTIC_RESPONSE_HEADERS,
+  redactSecrets,
+  UNAVAILABLE_BACKOFF_MS,
+  type ClassifiedError,
+} from "./errors.js";
 
 const UNSUPPORTED_RESPONSE_FIELDS = [
   "temperature",
@@ -85,6 +91,8 @@ export interface PlanFetchOptions {
   maxRetries?: number;
   backoffMs?: number[];
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Observe the final classified non-2xx failure for the stream wrapper. */
+  onFailure?: (failure: ClassifiedError) => void;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -139,7 +147,7 @@ function isReplayableBody(body: BodyInit | null | undefined): boolean {
 export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
   const baseFetch = options.fetch ?? fetch;
   const maxRetries = Math.max(0, Math.min(options.maxRetries ?? 2, 3));
-  const backoff = options.backoffMs && options.backoffMs.length > 0 ? options.backoffMs : [500, 1_500];
+  const backoff = options.backoffMs && options.backoffMs.length > 0 ? options.backoffMs : UNAVAILABLE_BACKOFF_MS;
   const sleep = options.sleep ?? defaultSleep;
 
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -166,7 +174,7 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
       } catch {
         // body not readable; classify from status alone
       }
-      const classified: ClassifiedError = classifyHttpFailure(response.status, text);
+      const classified: ClassifiedError = classifyHttpFailure(response.status, text, response.headers);
 
       if (classified.kind === "subscription_unavailable" && attempt < maxRetries && replayable) {
         const delay = backoff[Math.min(attempt, backoff.length - 1)] ?? 1_000;
@@ -176,9 +184,18 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
         continue;
       }
 
+      options.onFailure?.(classified);
       const headers = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length", "transfer-encoding", "connection"]) {
         headers.delete(name);
+      }
+      for (const name of DIAGNOSTIC_RESPONSE_HEADERS) {
+        const value = headers.get(name);
+        if (value !== null) headers.set(name, redactSecrets(value));
+      }
+      if (classified.kind === "subscription_usage_limit") {
+        // OMP 19.8.14 honors this explicit verdict before status/text heuristics.
+        headers.set("x-should-retry", "false");
       }
       const nullBody = response.status === 304 || response.status === 204 || response.status === 205;
       if (nullBody) {
@@ -191,10 +208,16 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
       headers.set("content-type", "application/json");
       const body = JSON.stringify({
         detail: classified.message,
+        status: classified.status,
         error: {
           message: classified.message,
           type: classified.kind,
           code: classified.code ?? classified.kind,
+          status: classified.status,
+          detail: classified.detail,
+          request_id: classified.requestId,
+          retry_after: classified.retryAfter,
+          resets_at: classified.resetsAt,
         },
       });
       return new Response(body, {

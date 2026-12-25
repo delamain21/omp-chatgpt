@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import type { StandardEffort } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { setImmediate as immediate } from "node:timers/promises";
 import {
   createHash,
   createPublicKey,
@@ -32,6 +35,7 @@ import {
   refreshSiwcCredential,
   requestTokenRefresh,
   revokeRefreshToken,
+  startLoopbackServer,
   verifyIdToken,
   type CredentialLike,
   type PlanCredential,
@@ -45,7 +49,14 @@ import {
   readStore,
   withAuthLock,
 } from "../src/storage.js";
-import { classifyHttpFailure, classifyStreamEvent, redactSecrets } from "../src/errors.js";
+import {
+  DIAGNOSTIC_RESPONSE_HEADERS,
+  classifyFailure,
+  classifyHttpFailure,
+  classifyStreamEvent,
+  redactSecrets,
+  type ClassifiedError,
+} from "../src/errors.js";
 import {
   PLAN_BASE_URL,
   PLAN_PROVIDER_ID,
@@ -136,6 +147,8 @@ interface MockState {
   idTokenOverrides?: IdTokenOverrides;
   refreshBehavior?: (form: URLSearchParams, call: number) => MockResponseSpec | Promise<MockResponseSpec>;
   refreshCalls: number;
+  discoveryAlgorithms?: string[];
+  extraJwksKeys?: Record<string, unknown>[];
   revokeBehavior?: (form: URLSearchParams, call: number) => MockResponseSpec;
   modelsStatus: number;
   modelsBody: unknown;
@@ -208,12 +221,15 @@ async function startMockServer(): Promise<MockServer> {
           token_endpoint: `${baseUrl}/oauth/token`,
           revocation_endpoint: `${baseUrl}/oauth/revoke`,
           jwks_uri: `${baseUrl}/jwks`,
+          ...(state.discoveryAlgorithms
+            ? { id_token_signing_alg_values_supported: state.discoveryAlgorithms }
+            : {}),
         });
         return;
       }
 
       if (method === "GET" && requestUrl.pathname === "/jwks") {
-        sendJson(res, 200, { keys: [rsaPublicJwk] });
+        sendJson(res, 200, { keys: [rsaPublicJwk, ...(state.extraJwksKeys ?? [])] });
         return;
       }
 
@@ -1311,9 +1327,11 @@ describe("refresh and logout", () => {
           scope: "",
         },
       });
-      await expect(
-        refreshSiwcCredential(sameScope, { fetch, discoveryUrl: mock.discoveryUrl }),
-      ).rejects.toThrow(/invalid_grant/i);
+      const emptyScope = await refreshSiwcCredential(sameScope, { fetch, discoveryUrl: mock.discoveryUrl });
+      expect(emptyScope.access).toBe("access-empty-scope");
+      expect(emptyScope.refresh).toBe("refresh-empty-scope");
+      expect(emptyScope.scope).toBe(SIWC_SCOPE);
+      expect(emptyScope.planUsageEnabled).toBe(true);
 
       const metadataOnly = {
         access: credential.access,
@@ -1346,7 +1364,7 @@ describe("refresh and logout", () => {
     }
   });
 
-  test("rotating refresh requires a new refresh_token in the response", async () => {
+  test("refresh reuses the existing refresh_token when rotation is omitted", async () => {
     const mock = await startMockServer();
     try {
       const credential = await runLogin(mock);
@@ -1359,25 +1377,20 @@ describe("refresh and logout", () => {
           scope: SIWC_SCOPE,
         },
       });
-      let caught: unknown;
-      try {
-        await refreshSiwcCredential(
-          { ...credential, expires: Date.now() - 1_000 },
-          { fetch, discoveryUrl: mock.discoveryUrl },
-        );
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
-      expect((caught as Error).message).toContain("invalid_grant");
-      expect((caught as Error).message).toContain("rotated refresh_token");
-      expect((caught as ReauthorizeRequiredError).clientId).toBe(credential.clientId);
+      const refreshed = await refreshSiwcCredential(
+        { ...credential, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      expect(refreshed.access).toBe("access-without-rotation");
+      expect(refreshed.refresh).toBe(credential.refresh);
+      expect(refreshed.scope).toBe(SIWC_SCOPE);
+      expect(refreshed.planUsageEnabled).toBe(true);
     } finally {
       await mock.close();
     }
   });
 
-  test("refresh validates a present ID token with RS256 only, JWKS claims, and no nonce", async () => {
+  test("refresh validates ID tokens with discovery-aligned algorithms, JWKS claims, and no nonce", async () => {
     const mock = await startMockServer();
     try {
       const credential = await runLogin(mock);
@@ -1437,14 +1450,27 @@ describe("refresh and logout", () => {
       ).rejects.toThrow(/signature verification failed/i);
 
       const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
-      const esHeader = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT", kid: "test-key-1" })).toString("base64url");
+      const ecJwk = {
+        ...(ec.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+        kid: "ec-key-1",
+        use: "sig",
+        alg: "ES256",
+      };
+      mock.state.extraJwksKeys = [ecJwk];
+      mock.state.discoveryAlgorithms = ["RS256", "ES256"];
+      const esHeader = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT", kid: "ec-key-1" })).toString("base64url");
       const esPayload = Buffer.from(JSON.stringify(claims())).toString("base64url");
       const esInput = `${esHeader}.${esPayload}`;
       const esSignature = cryptoSign("sha256", Buffer.from(esInput), {
         key: ec.privateKey,
         dsaEncoding: "ieee-p1363",
       }).toString("base64url");
-      await expect(refreshWithIdToken(`${esInput}.${esSignature}`)).rejects.toThrow(/not allowed/i);
+      const esToken = `${esInput}.${esSignature}`;
+      const accepted = await refreshWithIdToken(esToken);
+      expect(accepted.email).toBe("refreshed@example.com");
+      mock.state.discoveryAlgorithms = ["RS256"];
+      await expect(refreshWithIdToken(esToken)).rejects.toThrow(/not allowed/i);
+      mock.state.discoveryAlgorithms = ["RS256", "ES256"];
 
       // Composite accountId-only rows resolve the same subject and client_id.
       const partial = await refreshWithIdToken(signRs256(claims()), {
@@ -1862,14 +1888,72 @@ describe("refresh and logout", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Loopback lifecycle
+// ---------------------------------------------------------------------------
+
+describe("loopback lifecycle", () => {
+  test("close before waitForCallback does not produce an unhandled rejection", async () => {
+    const session = await startLoopbackServer({ state: "loopback-state", timeoutMs: 1_000 });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await session.close();
+      // Flush the rejection turn without a wall-clock delay.
+      await immediate();
+      expect(unhandled).toEqual([]);
+      await expect(session.waitForCallback()).rejects.toThrow(/cancelled/i);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await session.close();
+    }
+  });
+
+  test("an occupied preferred port falls back to an ephemeral loopback port", async () => {
+    const blocker = createServer();
+    try {
+      const listening = Promise.withResolvers<void>();
+      const onError = (error: Error) => listening.reject(error);
+      blocker.once("error", onError);
+      blocker.listen(0, "127.0.0.1", () => {
+        blocker.off("error", onError);
+        listening.resolve();
+      });
+      await listening.promise;
+      const address = blocker.address();
+      if (!address || typeof address === "string") throw new Error("Blocker did not report a TCP port");
+      const session = await startLoopbackServer({
+        state: "port-fallback-state",
+        preferredPort: address.port,
+        timeoutMs: 1_000,
+      });
+      try {
+        const redirect = new URL(session.redirectUri);
+        expect(redirect.hostname).toBe("127.0.0.1");
+        expect(Number(redirect.port)).not.toBe(address.port);
+        expect(Number(redirect.port)).toBeGreaterThan(0);
+      } finally {
+        await session.close();
+      }
+    } finally {
+      const closed = Promise.withResolvers<void>();
+      blocker.close(() => closed.resolve());
+      await closed.promise;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 4. Error classification, payload sanitization, fetch wrapper
 // ---------------------------------------------------------------------------
 
 describe("errors and transport safety", () => {
   test("classifies detail payloads, HTTP statuses, and subscription_sharing_* codes", () => {
-    const authError = classifyHttpFailure(401, JSON.stringify({ detail: "Invalid bearer token" }));
+    const authError = classifyHttpFailure(401, JSON.stringify({ detail: "Invalid credential" }));
     expect(authError.kind).toBe("auth");
-    expect(authError.message).toContain("Invalid bearer token");
+    expect(authError.message).toContain("Invalid credential");
     expect(authError.message).toContain("/login chatgpt");
     expect(authError.retryable).toBe(false);
     expect(authError.preserveCredentials).toBe(true);
@@ -1895,6 +1979,15 @@ describe("errors and transport safety", () => {
     expect(usageLimit.retryable).toBe(false);
     expect(usageLimit.terminal).toBe(false);
     expect(usageLimit.preserveCredentials).toBe(true);
+    const directUsageLimit = classifyFailure({
+      status: 403,
+      payload: JSON.stringify({ detail: "subscription_sharing_usage_limit_exceeded" }),
+    });
+    for (const classified of [usageLimit, directUsageLimit]) {
+      expect(classified.detail).toBe("subscription_sharing_usage_limit_exceeded");
+      expect(classified.message).toContain("subscription_sharing_usage_limit_exceeded");
+      expect(classified.message).not.toContain("upstream detail: [redacted]");
+    }
     expect(usageLimit.message).toMatch(/usage limit/i);
     expect(usageLimit.message).not.toMatch(/\b(?:in|after)\s+\d+\s*(?:s|sec|second|min|minute|hour|h)\b/i);
     expect(usageLimit.message).not.toMatch(/\b(?:tomorrow|midnight|\d{1,2}:\d{2})\b/i);
@@ -1942,6 +2035,122 @@ describe("errors and transport safety", () => {
     expect(nestedDetail.message).toContain("bad field");
     const plainText = classifyHttpFailure(502, "gateway exploded");
     expect(plainText.message).toContain("gateway exploded");
+  });
+
+  test("classifyFailure redacts secrets and SSE null errors retain top-level diagnostics", () => {
+    const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
+    const raw = `proxy failure Bearer ${jwt} access_token=form-secret "refresh_token":"json-secret"`;
+    const classified = classifyFailure({ status: 400, payload: raw });
+    for (const value of [classified.message, classified.detail, classified.raw]) {
+      expect(value ?? "").not.toContain(jwt);
+      expect(value ?? "").not.toContain("form-secret");
+      expect(value ?? "").not.toContain("json-secret");
+    }
+
+    const nullError = classifyStreamEvent({
+      type: "response.failed",
+      status: 429,
+      code: "subscription_sharing_usage_limit_exceeded",
+      message: `top-level cap ${jwt}`,
+      response: { error: null },
+    });
+    expect(nullError?.kind).toBe("subscription_usage_limit");
+    expect(nullError?.message).toContain("top-level cap");
+    expect(nullError?.message).toContain("Settings → Usage");
+    expect(nullError?.message).not.toContain(jwt);
+  });
+
+  test("long diagnostic identifiers are preserved without exposing opaque secrets", () => {
+    const requestId = "req_0123456789abcdef0123456789abcdef01234567";
+    const opaque = "A9f".repeat(20);
+    const classified = classifyHttpFailure(
+      429,
+      JSON.stringify({ detail: `subscription_sharing_usage_limit_exceeded ${opaque}` }),
+      { "x-request-id": requestId },
+    );
+    expect(classified.requestId).toBe(requestId);
+    expect(classified.detail).toContain("subscription_sharing_usage_limit_exceeded");
+    expect(classified.detail).not.toContain(opaque);
+    expect(classified.message).toContain(requestId);
+    expect(classified.message).not.toContain(opaque);
+    expect(redactSecrets("subscription_sharing_usage_limit_exceeded")).toBe(
+      "subscription_sharing_usage_limit_exceeded",
+    );
+    expect(redactSecrets(requestId)).toBe(requestId);
+    expect(redactSecrets(opaque)).toBe("[redacted]");
+  });
+
+  test("plan fetch preserves redacted usage-limit context and disables OMP retries", async () => {
+    const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
+    const requestId = "req_0123456789abcdef0123456789abcdef01234567";
+    const upstreamDetail = `subscription_sharing_usage_limit_exceeded ${jwt} sk-1234567890`;
+    let observed: ClassifiedError | undefined;
+    const upstreamFetch = (async () =>
+      new Response(JSON.stringify({ detail: upstreamDetail, error: { code: "subscription_sharing_usage_limit_exceeded", message: upstreamDetail } }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "x-request-id": requestId,
+          "retry-after": "120",
+          resets_at: "2027-01-01T00:00:00Z",
+        },
+      })) as unknown as typeof fetch;
+    const response = await createPlanFetch({
+      fetch: upstreamFetch,
+      onFailure: failure => {
+        observed = failure;
+      },
+    })("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("x-request-id")).toBe(requestId);
+    expect(response.headers.get("retry-after")).toBe("120");
+    const body = (await response.json()) as {
+      detail?: string;
+      status?: number;
+      error?: {
+        detail?: string;
+        status?: number;
+        request_id?: string;
+        retry_after?: string;
+        resets_at?: string;
+      };
+    };
+    expect(body.detail).toContain("HTTP 429");
+    expect(body.detail).toContain(requestId);
+    expect(body.detail).toContain("120");
+    expect(body.detail).toContain("2027-01-01T00:00:00Z");
+    expect(body.detail).toContain("Settings → Usage");
+    expect(body.detail).not.toContain(jwt);
+    expect(body.detail).not.toContain("sk-1234567890");
+    expect(body.status).toBe(429);
+    expect(body.error?.status).toBe(429);
+    expect(body.error?.request_id).toBe(requestId);
+    expect(body.error?.retry_after).toBe("120");
+    expect(body.error?.resets_at).toBe("2027-01-01T00:00:00Z");
+    expect(body.error?.detail).not.toContain(jwt);
+    expect(observed?.kind).toBe("subscription_usage_limit");
+    expect(observed?.retryable).toBe(false);
+    expect(observed?.message).not.toContain(jwt);
+  });
+
+  test("plan fetch redacts every diagnostic response header alias", async () => {
+    const headers = new Headers();
+    for (const [index, name] of DIAGNOSTIC_RESPONSE_HEADERS.entries()) {
+      headers.set(name, `sk-${index}-${"a".repeat(40)}`);
+    }
+    const upstreamFetch = (async () =>
+      new Response(JSON.stringify({ detail: "bad request" }), {
+        status: 400,
+        headers,
+      })) as unknown as typeof fetch;
+    const response = await createPlanFetch({ fetch: upstreamFetch })(
+      "https://api.openai.com/v1/responses",
+      { method: "POST", body: "{}" },
+    );
+    for (const name of DIAGNOSTIC_RESPONSE_HEADERS) {
+      expect(response.headers.get(name)).toBe("[redacted]");
+    }
   });
 
   test("payload sanitizer strips unsupported fields, enforces store:false/stream:true, and moves system input to instructions", () => {
@@ -2226,6 +2435,8 @@ interface FakeEventStream {
   fail(error: unknown): void;
   resolveResult(result: unknown): void;
   rejectResult(error: unknown): void;
+  returnCalls: number;
+  return(): Promise<void>;
   result(): Promise<unknown>;
   readonly done: boolean;
   [Symbol.asyncIterator](): AsyncIterator<unknown>;
@@ -2267,6 +2478,10 @@ function createFakeEventStream(): FakeEventStream {
     },
     rejectResult(error) {
       resultDeferred.reject(error);
+    },
+    returnCalls: 0,
+    async return() {
+      stream.returnCalls += 1;
     },
     result: () => resultDeferred.promise,
     get done() {
@@ -2536,7 +2751,11 @@ describe("extension entrypoint", () => {
       directNativeCalls.push({ stream, options });
       return stream;
     }) as never;
-    const directWrapped = mod.createChatGptPlanStream(directNative);
+    const directWrapped = mod.createChatGptPlanStream(directNative) as unknown as (
+      model: Record<string, unknown>,
+      context: unknown,
+      options: Record<string, unknown>,
+    ) => FakeEventStream;
 
     let basePayloadCalled = false;
     let baseSseCalled = false;
@@ -2652,6 +2871,65 @@ describe("extension entrypoint", () => {
     await expect(outerD.result()).rejects.toThrow("native sync boom");
   });
 
+  test("usage-limit SSE failures remain terminal on premature EOF and close the inner stream", async () => {
+    // Static import would bypass this suite's intentional OMP module-mock boundary.
+    const { createChatGptPlanStream } = await import("../src/index.ts");
+    const nativeCalls: Array<{ stream: FakeEventStream; options: Record<string, unknown> }> = [];
+    const native = ((_model: Record<string, unknown>, _context: unknown, options: Record<string, unknown>) => {
+      const stream = createFakeEventStream();
+      nativeCalls.push({ stream, options });
+      return stream;
+    }) as never;
+    const wrapped = createChatGptPlanStream(native);
+    const streamFn = wrapped as unknown as (
+      model: Record<string, unknown>,
+      context: unknown,
+      options: Record<string, unknown>,
+    ) => FakeEventStream;
+    const outer = streamFn(
+      { id: "gpt-6.3-astra", provider: PLAN_PROVIDER_ID, api: "openai-responses" },
+      { messages: [] },
+      { apiKey: "test-token", fetch: async () => new Response("{}", { status: 200 }) },
+    );
+    const { stream: inner, options } = nativeCalls[0];
+    const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
+    (options.onSseEvent as (event: unknown, model: unknown) => void)(
+      {
+        data: JSON.stringify({
+          type: "response.failed",
+          response: {
+            status: 429,
+            error: { code: "subscription_sharing_usage_limit_exceeded", message: `stream cap ${jwt}` },
+            headers: { "x-request-id": "req_stream", "retry-after": "60" },
+            resets_at: "2027-01-01T00:00:00Z",
+          },
+        }),
+      },
+      undefined,
+    );
+    // HTTP 200 carried the SSE event; no terminal native event follows (EOF).
+    inner.end({ stopReason: "error", errorMessage: "native EOF" });
+    const emitted: unknown[] = [];
+    for await (const event of outer) emitted.push(event);
+    const result = (await outer.result()) as {
+      errorMessage?: string;
+      errorStatus?: number;
+      errorId?: number;
+      errorClassificationMessage?: string;
+    };
+    expect(inner.returnCalls).toBe(1);
+    expect(result.errorMessage).toContain("Settings → Usage");
+    expect(result.errorMessage).toContain("req_stream");
+    expect(result.errorMessage).toContain("60");
+    expect(result.errorMessage).not.toContain(jwt);
+    expect(result.errorStatus).toBe(429);
+    expect(AIError.retriable(AIError.classifyMessage(result))).toBe(false);
+    expect(AIError.retriable(result.errorId)).toBe(false);
+    expect(AIError.is(result.errorId ?? 0, AIError.Flag.RetriesExhausted)).toBe(true);
+    expect(AIError.is(result.errorId ?? 0, AIError.Flag.UsageLimit)).toBe(false);
+    expect(emitted).toEqual([]);
+  });
+
   test("native SQLite login, targeted consent, rotation, status and one-of-two deletion", async () => {
     // OMP resolves its config and dotenv roots at import time, before opening SQLite.
     const isolated = {
@@ -2673,8 +2951,10 @@ describe("extension entrypoint", () => {
       try {
         extension({
           registerProvider(id, config) { registerOAuthProvider({ id, ...config.oauth! }); },
-          registerCommand(_name, config) { command = config.handler; },
-          on(name, hook) { hooks[name] = hook; },
+          registerCommand(_name, config) {
+            command = config.handler as unknown as (args: string, ctx: unknown) => Promise<void>;
+          },
+          on(name, hook) { hooks[name] = hook as unknown as (...args: unknown[]) => Promise<void>; },
         } as Parameters<typeof extension>[0]);
         await storage.credentials.reload();
         await withOpenAiFetchMock({}, async (calls, realFetch, authState) => {
@@ -2719,7 +2999,7 @@ describe("extension entrypoint", () => {
           expect(authState.lastUrl!.searchParams.get("ext_agent_host_id")).toBe(host);
           await storage.credentials.reload();
           const [personal, team] = accounts();
-          expect(accounts().map(row => row.credential.accountId)).toEqual([
+          expect(accounts().map(row => row.credential.type === "oauth" ? row.credential.accountId : undefined)).toEqual([
             "user-sub-1:oaiapp_personal", "user-sub-1:oaiapp_team",
           ]);
           await command("status", ctx);
@@ -2763,7 +3043,7 @@ describe("extension entrypoint", () => {
           await login();
           pick = 0;
           await command("logout", ctx);
-          expect(accounts().map(row => row.credential.accountId)).toEqual(["user-sub-1:oaiapp_third"]);
+          expect(accounts().map(row => row.credential.type === "oauth" ? row.credential.accountId : undefined)).toEqual(["user-sub-1:oaiapp_third"]);
           expect(revokeForms()[1]).toEqual({
             client_id: "oaiapp_personal", token: "handler-refresh-token-oaiapp_personal", token_type_hint: "refresh_token",
           });
@@ -2797,6 +3077,89 @@ describe("extension entrypoint", () => {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
+    }
+  });
+
+  test("session start generations prevent a stale watcher from replacing a newer session", async () => {
+    // Load after the suite's intentional OMP module-mock boundary is installed.
+    const { default: extension } = await import("../src/index.ts");
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+    extension({
+      registerProvider() {},
+      on(name: string, hook: unknown) {
+        handlers[name] = hook as unknown as (event: unknown, ctx: unknown) => Promise<void>;
+      },
+    } as never);
+
+    const makeStorage = (withGrant: boolean, disabled?: Promise<unknown[]>) => {
+      const rows = withGrant ? [{
+        id: 1,
+        provider: PLAN_PROVIDER_ID,
+        credential: {
+          type: "oauth",
+          access: "access-one",
+          refresh: "refresh-one",
+          expires: Date.now() + 60_000,
+          accountId: "user:oaiapp_test_123456",
+          sub: "user",
+          clientId: "oaiapp_test_123456",
+          scope: SIWC_SCOPE,
+        },
+      }] : [];
+      let generation: (() => void) | undefined;
+      let unsubscribed = false;
+      const credentials = {
+        list: () => rows,
+        listDisabled: () => disabled ?? Promise.resolve([]),
+        reload: async () => {},
+        upsert: async () => [],
+        onGeneration: (callback: () => void) => {
+          generation = callback;
+          return () => { unsubscribed = true; };
+        },
+      };
+      return {
+        storage: { credentials },
+        rows,
+        get generation() { return generation; },
+        get unsubscribed() { return unsubscribed; },
+      };
+    };
+
+    const disabled = Promise.withResolvers<unknown[]>();
+    const first = makeStorage(true, disabled.promise);
+    const second = makeStorage(false);
+    const third = makeStorage(false);
+    const starts: Promise<void>[] = [];
+    try {
+      const firstStart = handlers.session_start!({}, { modelRegistry: { authStorage: first.storage } });
+      starts.push(firstStart);
+      await immediate();
+      await firstStart;
+      expect(first.generation).toBeDefined();
+
+      first.rows.length = 0;
+      first.generation!();
+      const secondStart = handlers.session_start!({}, { modelRegistry: { authStorage: second.storage } });
+      starts.push(secondStart);
+      await immediate();
+      expect(first.unsubscribed).toBe(true);
+
+      const thirdStart = handlers.session_start!({}, { modelRegistry: { authStorage: third.storage } });
+      starts.push(thirdStart);
+      await immediate();
+      await thirdStart;
+      expect(third.generation).toBeDefined();
+      expect(second.generation).toBeUndefined();
+
+      disabled.resolve([]);
+      await secondStart;
+      expect(second.generation).toBeUndefined();
+      expect(third.generation).toBeDefined();
+    } finally {
+      disabled.resolve([]);
+      await Promise.allSettled(starts);
+      await handlers.session_shutdown?.({}, {});
     }
   });
 });
@@ -2865,7 +3228,7 @@ describe("models and protocol", () => {
       expect(astra?.maxContextWindow).toBe(872_000);
       expect(astra?.reasoning).toBe(true);
       expect(astra?.maxTokens).toBe(128_000);
-      expect(astra?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh", "max"] });
+      expect(astra?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh", "max"] as StandardEffort[] });
       expect(astra?.input).toEqual(["text", "image", "audio"]);
 
       const sol = models.find((model) => model.id === "gpt-6.1-sol");
@@ -2908,7 +3271,7 @@ describe("models and protocol", () => {
       const fallbackAstra = fallback.find((model) => model.id === "gpt-6.3-astra");
       expect(fallbackAstra?.contextWindow).toBe(272_000);
       expect(fallbackAstra?.maxContextWindow).toBe(872_000);
-      expect(fallbackAstra?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh", "max"] });
+      expect(fallbackAstra?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh", "max"] as StandardEffort[] });
       expect(fallbackAstra?.input).toEqual(["text", "image"]);
       expect(getLastModelDiscovery()).toEqual({
         source: "fallback",
@@ -2949,19 +3312,19 @@ describe("models and protocol", () => {
 
   test("gpt-6* and future gpt-[5-9]/gpt-NN models are reasoning with effort levels and 128k maxTokens", () => {
     const cases = [
-      { id: "gpt-6", efforts: ["low", "medium", "high", "xhigh"] },
-      { id: "gpt-6-preview", efforts: ["low", "medium", "high", "xhigh"] },
-      { id: "gpt-6.1-mini", efforts: ["low", "medium", "high", "xhigh"] },
-      { id: "gpt-7", efforts: ["low", "medium", "high", "xhigh"] },
-      { id: "gpt-12-mini", efforts: ["low", "medium", "high", "xhigh"] },
+      { id: "gpt-6", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] },
+      { id: "gpt-6-preview", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] },
+      { id: "gpt-6.1-mini", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] },
+      { id: "gpt-7", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] },
+      { id: "gpt-12-mini", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] },
     ];
     for (const entry of cases) {
       const model = modelFromApiEntry({ id: entry.id, visibility: "list" });
       expect(model).toBeDefined();
       expect(model?.reasoning).toBe(true);
       expect(model?.maxTokens).toBe(128_000);
-      expect(model?.thinking).toEqual({ mode: "effort", efforts: entry.efforts });
-      expect(model?.cost.longContext).toBeUndefined();
+      expect(model?.thinking).toEqual({ mode: "effort", efforts: entry.efforts as StandardEffort[] });
+      expect(Object.hasOwn(model?.cost ?? {}, "longContext")).toBe(false);
     }
 
     const nonReasoning = modelFromApiEntry({ id: "gpt-4.1", visibility: "list" });
@@ -2993,7 +3356,7 @@ describe("models and protocol", () => {
       supported_reasoning_levels: null,
     });
     expect(nullLevels?.reasoning).toBe(true);
-    expect(nullLevels?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh"] });
+    expect(nullLevels?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] });
 
     const curatedNullLevels = modelFromApiEntry({
       slug: "gpt-6.3-astra",
@@ -3004,7 +3367,7 @@ describe("models and protocol", () => {
     expect(curatedNullLevels?.reasoning).toBe(true);
     expect(curatedNullLevels?.thinking).toEqual({
       mode: "effort",
-      efforts: ["low", "medium", "high", "xhigh", "max"],
+      efforts: ["low", "medium", "high", "xhigh", "max"] as StandardEffort[],
     });
 
     const nonArrayLevels = modelFromApiEntry({
@@ -3014,7 +3377,7 @@ describe("models and protocol", () => {
       supported_reasoning_levels: "high",
     });
     expect(nonArrayLevels?.reasoning).toBe(true);
-    expect(nonArrayLevels?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh"] });
+    expect(nonArrayLevels?.thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high", "xhigh"] as StandardEffort[] });
   });
 
   test("reasoning level parsing accepts objects/strings, filters unsupported efforts, and keeps plain-text names", async () => {
@@ -3060,7 +3423,7 @@ describe("models and protocol", () => {
     const model = models[0];
     expect(model.id).toBe("gpt-6.3-astra");
     expect(model.name).toBe("GPT-6.3-Astra");
-    expect(model.thinking).toEqual({ mode: "effort", efforts: ["low", "high", "max"] });
+    expect(model.thinking).toEqual({ mode: "effort", efforts: ["low", "high", "max"] as StandardEffort[] });
     expect(model.contextWindow).toBe(272_000);
     expect(model.maxContextWindow).toBe(872_000);
     expect(model.maxTokens).toBe(128_000);
@@ -3078,9 +3441,9 @@ describe("models and protocol", () => {
       }),
     });
     expect(noPriority.map((entry) => entry.id)).toEqual(["gpt-6-sol", "gpt-6-astra"]);
-    expect(noPriority[0].thinking).toEqual({ mode: "effort", efforts: ["low", "medium"] });
+    expect(noPriority[0].thinking).toEqual({ mode: "effort", efforts: ["low", "medium"] as StandardEffort[] });
     expect(noPriority[0].maxTokens).toBe(128_000);
-    expect(noPriority[1].thinking).toEqual({ mode: "effort", efforts: ["high"] });
+    expect(noPriority[1].thinking).toEqual({ mode: "effort", efforts: ["high"] as StandardEffort[] });
 
     const dataModels = await fetchPlanModels("token-abc", {
       baseUrl: "https://mock.example/v1",
@@ -3263,7 +3626,7 @@ describe("models and protocol", () => {
     expect(first.map((model) => model.id)).toEqual(["gpt-6.3-astra", "gpt-6-empty-levels"]);
     const astra = first[0];
     expect(astra.name).toBe("GPT-6.3-Astra");
-    expect(astra.thinking).toEqual({ mode: "effort", efforts: ["low", "high"] });
+    expect(astra.thinking).toEqual({ mode: "effort", efforts: ["low", "high"] as StandardEffort[] });
     expect(astra.reasoning).toBe(true);
     expect(astra.contextWindow).toBe(272_000);
     expect(astra.maxContextWindow).toBe(872_000);
@@ -3274,7 +3637,7 @@ describe("models and protocol", () => {
     expect(emptyLevels.maxContextWindow).toBeUndefined();
 
     first[0].name = "MUTATED";
-    first[0].thinking?.efforts.push("bogus");
+    first[0].thinking?.efforts.push("bogus" as StandardEffort);
     const second = await listPlanModels("token-abc", {
       baseUrl: "https://mock.example/v1/",
       fetch: liveFetch,
@@ -3282,7 +3645,7 @@ describe("models and protocol", () => {
     });
     expect(calls).toBe(1);
     expect(second[0].name).toBe("GPT-6.3-Astra");
-    expect(second[0].thinking).toEqual({ mode: "effort", efforts: ["low", "high"] });
+    expect(second[0].thinking).toEqual({ mode: "effort", efforts: ["low", "high"] as StandardEffort[] });
 
     const failingFetch = (async () =>
       new Response(JSON.stringify({ error: { message: "down" } }), {
@@ -3324,6 +3687,51 @@ describe("models and protocol", () => {
     expect(other.map((model) => model.id)).toEqual(["gpt-6-other"]);
   });
 
+  test("model cache fingerprints tuple boundaries instead of raw delimiter keys", async () => {
+    let calls = 0;
+    const fetchModel = (id: string) =>
+      (async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ models: [{ id, visibility: "list" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+    const first = await listPlanModels("b\nc", { baseUrl: "a", fetch: fetchModel("gpt-6-luna"), cache: true });
+    const second = await listPlanModels("c", { baseUrl: "a\nb", fetch: fetchModel("gpt-6-sol"), cache: true });
+    expect(calls).toBe(2);
+    expect(first.map(model => model.id)).toEqual(["gpt-6-luna"]);
+    expect(second.map(model => model.id)).toEqual(["gpt-6-sol"]);
+  });
+
+  test("model cache prunes expired entries using the write-time TTL", async () => {
+    const originalNow = Date.now;
+    let now = 1_000_000;
+    let calls = 0;
+    Date.now = () => now;
+    const liveFetch = (async () => {
+      calls += 1;
+      now += 60_000;
+      return new Response(JSON.stringify({ models: [{ id: "gpt-6-luna", visibility: "list" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const options = { baseUrl: "https://expiry.example/v1", fetch: liveFetch, cache: true };
+    try {
+      await listPlanModels("token-expiry", options);
+      expect(calls).toBe(1);
+      now = 1_359_999;
+      await listPlanModels("token-expiry", options);
+      expect(calls).toBe(1);
+      now = 1_360_000;
+      await listPlanModels("token-expiry", options);
+      expect(calls).toBe(2);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
   test("safeDiscoveryError redacts tokens and JWTs and truncates bounded detail", () => {
     const token = "access-token-very-secret-1234567890";
     const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
@@ -3362,6 +3770,16 @@ describe("models and protocol", () => {
     const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
     expect(redactSecrets(`Bearer ${jwt} sk-1234567890`)).toBe("Bearer [redacted] [redacted]");
     expect(redactSecrets(`token ${jwt}`)).toBe("token [redacted-jwt]");
+
+    const longSnakeSecret = `secret_${"a".repeat(40)}`;
+    expect(redactSecrets(`Bearer ${longSnakeSecret}`)).toBe("Bearer [redacted]");
+    expect(redactSecrets(`access_token=${longSnakeSecret}`)).toBe("access_token=[redacted]");
+    expect(redactSecrets(`{"refresh_token":"${longSnakeSecret}"}`)).toBe(
+      '{"refresh_token":"[redacted]"}',
+    );
+    expect(redactSecrets(`oaiapp_${"a".repeat(40)}`)).toBe("[redacted]");
+    expect(redactSecrets(`sk-${"a".repeat(40)}`)).toBe("[redacted]");
+    expect(redactSecrets(`eyJ${"a".repeat(40)}.${"b".repeat(40)}.${"c".repeat(40)}`)).toBe("[redacted-jwt]");
   });
 
   test("audio modality advertised by live /v1/models passes through; curated fallback stays text+image", () => {

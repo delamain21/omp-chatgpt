@@ -4,6 +4,7 @@
  * which prevents OMP from capping `contextWindow` when extendedContext is off.
  */
 
+import { createHash } from "node:crypto";
 import type { StandardEffort } from "@oh-my-pi/pi-ai";
 import { redactSecrets } from "./errors.js";
 
@@ -497,6 +498,19 @@ interface ModelCacheEntry {
 
 const modelCache = new Map<string, ModelCacheEntry>();
 
+/** SHA-256 fingerprint of the (normalized base URL, access token) tuple. */
+function modelCacheKey(normalizedBaseUrl: string, accessToken: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([normalizedBaseUrl, accessToken]))
+    .digest("hex");
+}
+
+function pruneExpiredModelCache(now: number): void {
+  for (const [key, entry] of modelCache) {
+    if (entry.expiresAt <= now) modelCache.delete(key);
+  }
+}
+
 function clonePlanModel(model: PlanModelConfig): PlanModelConfig {
   return {
     ...model,
@@ -532,15 +546,16 @@ export interface ListPlanModelsOptions extends FetchModelsOptions {
 
 /**
  * Cached live discovery used by the provider's fetchDynamicModels hook.
- * Only successful live `/v1/models` results are cached in a Map keyed by
- * normalized base URL + access token; failures return the curated fallback
- * and stay uncached so the next call retries immediately.
+ * Only successful live `/v1/models` results are cached in a Map keyed by a
+ * SHA-256 fingerprint of (normalized base URL, access token); failures return
+ * the curated fallback and stay uncached so the next call retries immediately.
  */
 export async function listPlanModels(accessToken: string, options: ListPlanModelsOptions = {}): Promise<PlanModelConfig[]> {
   const useCache = options.cache ?? (options.baseUrl === undefined && options.fetch === undefined);
   const normalizedBaseUrl = (options.baseUrl ?? planBaseUrl()).trim().replace(/\/+$/, "");
-  const key = `${normalizedBaseUrl}\n${accessToken}`;
+  const key = modelCacheKey(normalizedBaseUrl, accessToken);
   const now = Date.now();
+  if (useCache) pruneExpiredModelCache(now);
   if (useCache && !options.forceRefresh) {
     const cached = modelCache.get(key);
     if (cached && cached.expiresAt > now) {
@@ -551,10 +566,12 @@ export async function listPlanModels(accessToken: string, options: ListPlanModel
   const outcome = await discoverPlanModels(accessToken, options);
   lastModelDiscovery = cloneDiscoveryMetadata(outcome.metadata);
   if (useCache) {
+    const writeTime = Date.now();
+    pruneExpiredModelCache(writeTime);
     if (outcome.metadata.source === "live") {
       const models = outcome.models.map(clonePlanModel);
       modelCache.set(key, {
-        expiresAt: now + MODELS_CACHE_TTL_MS,
+        expiresAt: writeTime + MODELS_CACHE_TTL_MS,
         models,
         metadata: cloneDiscoveryMetadata(outcome.metadata),
       });

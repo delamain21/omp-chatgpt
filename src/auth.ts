@@ -102,6 +102,8 @@ export interface OidcMetadata {
   tokenEndpoint: string;
   revocationEndpoint: string;
   jwksUri: string;
+  /** Discovery id_token_signing_alg_values_supported when advertised. */
+  idTokenSigningAlgValuesSupported?: string[];
 }
 
 export interface DiscoverOptions {
@@ -251,6 +253,17 @@ function defaultMetadata(): OidcMetadata {
   };
 }
 
+function parseSigningAlgorithms(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const algorithms: string[] = [];
+  for (const entry of value) {
+    const algorithm = nonEmptyString(entry);
+    if (!algorithm) return undefined;
+    algorithms.push(algorithm);
+  }
+  return algorithms;
+}
+
 /** Discover endpoints, falling back to OpenAI's safe defaults on failure. */
 export async function discoverOidc(options: DiscoverOptions = {}): Promise<OidcMetadata> {
   const fallback = defaultMetadata();
@@ -289,12 +302,14 @@ export async function discoverOidc(options: DiscoverOptions = {}): Promise<OidcM
       if (!parsed || parsed.origin !== expectedOrigin) return fallbackValue;
       return raw;
     };
+    const idTokenSigningAlgValuesSupported = parseSigningAlgorithms(rec.id_token_signing_alg_values_supported);
     return {
       issuer: pick("issuer", fallback.issuer),
       authorizationEndpoint: pick("authorization_endpoint", fallback.authorizationEndpoint),
       tokenEndpoint: pick("token_endpoint", fallback.tokenEndpoint),
       revocationEndpoint: pick("revocation_endpoint", fallback.revocationEndpoint),
       jwksUri: pick("jwks_uri", fallback.jwksUri),
+      ...(idTokenSigningAlgValuesSupported !== undefined ? { idTokenSigningAlgValuesSupported } : {}),
     };
   } catch {
     if (options.signal?.aborted) {
@@ -394,7 +409,8 @@ function parseTokenResponse(rec: Record<string, unknown>, context: string): Toke
   const idToken = nonEmptyString(rec.id_token);
   if (rec.id_token !== undefined && !idToken) throw new SiwcAuthError("token_response", "Invalid id_token.");
   if (idToken) result.idToken = idToken;
-  if (typeof rec.scope === "string") result.scope = rec.scope;
+  const scope = nonEmptyString(rec.scope);
+  if (scope) result.scope = scope;
   const tokenType = nonEmptyString(rec.token_type);
   if (tokenType) result.tokenType = tokenType;
   const expiresRaw = typeof rec.expires_in === "number" ? rec.expires_in : typeof rec.expires_in === "string" && rec.expires_in.trim() !== "" ? Number(rec.expires_in) : undefined;
@@ -456,7 +472,7 @@ export async function exchangeAuthorizationCode(options: ExchangeOptions): Promi
   }
 }
 
-/** Refresh a rotating refresh token; maps dead-grant errors clearly. */
+/** Refresh using a refresh token; maps dead-grant errors clearly. */
 export async function requestTokenRefresh(tokenEndpoint: string, options: RefreshTokenRequestOptions): Promise<TokenResult> {
   const fetchImpl = options.fetch ?? fetch;
   const form = new URLSearchParams({
@@ -650,6 +666,9 @@ export async function loginSiwc(options: LoginOptions = {}): Promise<PlanCredent
     issuer: meta.issuer,
     clientId: exchangeClientId,
     nonce,
+    ...(meta.idTokenSigningAlgValuesSupported !== undefined
+      ? { allowedAlgorithms: meta.idTokenSigningAlgValuesSupported }
+      : {}),
     fetch: fetchImpl,
     signal: options.signal,
     now: now(),
@@ -664,7 +683,7 @@ export async function loginSiwc(options: LoginOptions = {}): Promise<PlanCredent
   }
 
   if (!tokenResponse.refreshToken) {
-    throw new SiwcAuthError("token_response", "Token response did not include a refresh_token; a rotating refresh token is required for long-lived access.", {
+    throw new SiwcAuthError("token_response", "Token response did not include a refresh_token; a refresh token is required for long-lived access.", {
       status: 200,
     });
   }
@@ -686,14 +705,15 @@ export async function loginSiwc(options: LoginOptions = {}): Promise<PlanCredent
 }
 
 // ---------------------------------------------------------------------------
-// Stateless rotating refresh
+// Stateless refresh
 // ---------------------------------------------------------------------------
 
 /**
  * Refresh credentials using only the supplied credential plus OIDC discovery.
- * No sidecar JSON is read or written, no lock is taken, and the rotated
- * refresh token is mandatory. The plan grant (scope/planUsageEnabled) is
- * immutable until reconsent: omitted scope inherits, explicit loss of
+ * No sidecar JSON is read or written and no lock is taken. A rotated refresh
+ * token is used when returned; otherwise the existing refresh token is reused.
+ * The plan grant (scope/planUsageEnabled) is immutable until reconsent:
+ * omitted scope inherits, and an explicit non-empty scope that loses
  * chatgpt.tokens.use.direct fails closed with a terminal invalid_grant.
  */
 export async function refreshSiwcCredential(credential: CredentialLike, options: RefreshOptions = {}): Promise<PlanCredential> {
@@ -734,15 +754,6 @@ export async function refreshSiwcCredential(credential: CredentialLike, options:
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 
-  if (!response.refreshToken) {
-    throw new ReauthorizeRequiredError({
-      clientId: identity.clientId,
-      code: "invalid_grant",
-      message:
-        "Reauthorization required: the refresh response did not include a rotated refresh_token (invalid_grant). Run /login chatgpt to sign in again.",
-    });
-  }
-
   const inputScope = typeof credential.scope === "string" ? credential.scope : "";
   const hadPlanUsage = hasPlanUsageScope(inputScope) || credential.planUsageEnabled === true;
   if (response.scope !== undefined && hadPlanUsage && !hasPlanUsageScope(response.scope)) {
@@ -762,7 +773,9 @@ export async function refreshSiwcCredential(credential: CredentialLike, options:
       issuer: meta.issuer,
       clientId: identity.clientId,
       expectedSubject: identity.sub,
-      allowedAlgorithms: ["RS256"],
+      ...(meta.idTokenSigningAlgValuesSupported !== undefined
+        ? { allowedAlgorithms: meta.idTokenSigningAlgValuesSupported }
+        : {}),
       fetch: fetchImpl,
       signal: options.signal,
       now: now(),
@@ -778,7 +791,7 @@ export async function refreshSiwcCredential(credential: CredentialLike, options:
   const expires = now() + (response.expiresIn ?? 3600) * 1000;
   return {
     access: response.accessToken,
-    refresh: response.refreshToken,
+    refresh: response.refreshToken ?? refreshToken,
     expires,
     accountId: accountIdOf(identity.sub, identity.clientId),
     sub: identity.sub,

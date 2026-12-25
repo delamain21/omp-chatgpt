@@ -32,6 +32,10 @@ export interface ClassifiedError {
   /** Deterministic backoff schedule in milliseconds. */
   backoffMs: number[];
   raw?: string;
+  /** Redacted upstream correlation and reset metadata. */
+  requestId?: string;
+  retryAfter?: string;
+  resetsAt?: string;
 }
 
 export interface OAuthErrorInfo {
@@ -40,11 +44,42 @@ export interface OAuthErrorInfo {
   detail?: string;
   type?: string;
   raw?: string;
+  requestId?: string;
+  retryAfter?: string;
+  resetsAt?: string;
 }
 
 export interface RedactSecretsOptions {
   accessToken?: string;
 }
+
+type ErrorHeaders = Headers | Record<string, unknown> | undefined;
+
+const REQUEST_ID_HEADER_NAMES = [
+  "x-request-id",
+  "x_request_id",
+  "request-id",
+  "request_id",
+  "requestId",
+] as const;
+const RETRY_AFTER_HEADER_NAMES = ["retry-after", "retry_after", "retryAfter"] as const;
+const RESET_AT_HEADER_NAMES = [
+  "resets_at",
+  "reset_at",
+  "resetAt",
+  "x-resets-at",
+  "x-ratelimit-reset",
+] as const;
+
+/** Diagnostic response headers whose values must be redacted before rewriting. */
+export const DIAGNOSTIC_RESPONSE_HEADERS = [
+  ...REQUEST_ID_HEADER_NAMES,
+  ...RETRY_AFTER_HEADER_NAMES,
+  ...RESET_AT_HEADER_NAMES,
+] as const;
+
+const LOWERCASE_SNAKE_CASE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
+const REQ_CORRELATION_ID = /^req_[A-Za-z0-9_-]+$/;
 
 /**
  * Shared secret redaction for OAuth/API error snippets: explicit access
@@ -60,7 +95,11 @@ export function redactSecrets(text: string, options: RedactSecretsOptions = {}):
     .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|oaiapp_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
     .replace(/\b(access_token|refresh_token|id_token(?:_hint)?|client_secret|code|token)=([^&\s"']+)/gi, "$1=[redacted]")
     .replace(/"(access_token|refresh_token|id_token(?:_hint)?|client_secret|code|token|access|refresh|idToken)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
-    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, "[redacted]");
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, (match) => {
+      // Secret-specific replacers above run first; preserve only diagnostic identifiers here.
+      if (LOWERCASE_SNAKE_CASE_IDENTIFIER.test(match) || REQ_CORRELATION_ID.test(match)) return match;
+      return "[redacted]";
+    });
 }
 
 const SUBSCRIPTION_CODES = [
@@ -87,6 +126,45 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return nonEmptyString(value);
+}
+
+function headerValue(headers: ErrorHeaders, ...names: string[]): string | undefined {
+  if (!headers) return undefined;
+  for (const name of names) {
+    if (typeof Headers !== "undefined" && headers instanceof Headers) {
+      const value = stringValue(headers.get(name));
+      if (value) return value;
+      continue;
+    }
+    for (const [key, raw] of Object.entries(headers)) {
+      if (key.toLowerCase() !== name.toLowerCase()) continue;
+      const value = stringValue(raw);
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+function contextValue(
+  records: Array<Record<string, unknown> | undefined>,
+  names: readonly string[],
+): string | undefined {
+  for (const record of records) {
+    for (const name of names) {
+      const value = stringValue(record?.[name]);
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+function redactedText(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : nonEmptyString(redactSecrets(value));
 }
 
 function findSubscriptionCode(...texts: Array<string | undefined>): SubscriptionCode | undefined {
@@ -166,8 +244,8 @@ export function extractErrorInfo(payload: unknown, fallbackText?: string): OAuth
 
   // Nested response object from SSE `response.failed`.
   const responseRec = asRecord(rec.response);
+  const respErrorRec = asRecord(responseRec?.error);
   if (responseRec) {
-    const respErrorRec = asRecord(responseRec.error);
     if (respErrorRec) {
       code ??= nonEmptyString(respErrorRec.code);
       type ??= nonEmptyString(respErrorRec.type);
@@ -177,6 +255,10 @@ export function extractErrorInfo(payload: unknown, fallbackText?: string): OAuth
     detail = detail ?? respDetails;
   }
 
+  const contextRecords = [rec, detailRec, errorRec, responseRec, respErrorRec];
+  const requestId = contextValue(contextRecords, REQUEST_ID_HEADER_NAMES);
+  const retryAfter = contextValue(contextRecords, RETRY_AFTER_HEADER_NAMES);
+  const resetsAt = contextValue(contextRecords, RESET_AT_HEADER_NAMES);
   const subscriptionCode = findSubscriptionCode(code, detail, description, message, raw);
   const effectiveDetail = detail ?? message ?? description ?? raw;
   if (!code && subscriptionCode) code = subscriptionCode;
@@ -188,6 +270,9 @@ export function extractErrorInfo(payload: unknown, fallbackText?: string): OAuth
     detail: effectiveDetail,
     type,
     raw,
+    ...(requestId ? { requestId } : {}),
+    ...(retryAfter ? { retryAfter } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
   };
 }
 
@@ -195,31 +280,62 @@ export interface ClassifyFailureInput {
   status?: number;
   payload?: unknown;
   text?: string;
+  headers?: ErrorHeaders;
 }
 
 const MAX_RETRIES = 2;
-const UNAVAILABLE_BACKOFF_MS = [1_000, 3_000];
+export const UNAVAILABLE_BACKOFF_MS = [1_000, 3_000];
+
+function formatFailureContext(
+  status: number | undefined,
+  detail: string | undefined,
+  requestId: string | undefined,
+  retryAfter: string | undefined,
+  resetsAt: string | undefined,
+): string {
+  const parts = [
+    status !== undefined ? `HTTP ${status}` : undefined,
+    detail ? `upstream detail: ${detail}` : undefined,
+    requestId ? `x-request-id: ${requestId}` : undefined,
+    retryAfter ? `Retry-After: ${retryAfter}` : undefined,
+    resetsAt ? `resets_at: ${resetsAt}` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
 
 /** Classify a failed API/OAuth payload (pre-stream or response.failed). */
 export function classifyFailure(input: ClassifyFailureInput): ClassifiedError {
   const info = extractErrorInfo(input.payload, input.text);
   const status = input.status;
   const code = info.code;
-  const subscriptionCode = findSubscriptionCode(code, info.detail, info.description);
-  const detail = info.detail ?? info.description;
+  const subscriptionCode = findSubscriptionCode(info.code, info.detail, info.description);
+  const detail = redactedText(info.detail ?? info.description);
+  const description = redactedText(info.description);
+  const raw = redactedText(info.raw);
+  const requestId = redactedText(
+    headerValue(input.headers, ...REQUEST_ID_HEADER_NAMES) ?? info.requestId,
+  );
+  const retryAfter = redactedText(
+    headerValue(input.headers, ...RETRY_AFTER_HEADER_NAMES) ?? info.retryAfter,
+  );
+  const resetsAt = redactedText(
+    headerValue(input.headers, ...RESET_AT_HEADER_NAMES) ?? info.resetsAt,
+  );
   const base = {
     ...(code ? { code } : {}),
     ...(detail ? { detail } : {}),
     ...(status !== undefined ? { status } : {}),
-    ...(info.raw ? { raw: info.raw } : {}),
+    ...(raw ? { raw } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(retryAfter ? { retryAfter } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
   };
 
   if (subscriptionCode === "subscription_sharing_usage_limit_exceeded") {
     return {
       ...base,
       kind: "subscription_usage_limit",
-      message:
-        "ChatGPT plan usage limit exceeded. Wait for your plan's usage limit to reset or upgrade your plan, then try again.",
+      message: `ChatGPT plan usage limit exceeded${formatFailureContext(status, detail, requestId, retryAfter, resetsAt)}. Open ChatGPT Settings → Usage to review app-specific and plan limits; wait for the applicable reset or upgrade your plan, then try again.`,
       retryable: false,
       terminal: false,
       preserveCredentials: true,
@@ -341,8 +457,8 @@ export function classifyFailure(input: ClassifyFailureInput): ClassifiedError {
     kind: "unknown",
     message:
       detail ??
-      info.description ??
-      info.raw ??
+      description ??
+      raw ??
       `ChatGPT plan request failed${status !== undefined ? ` (${status})` : ""}.`,
     retryable: false,
     terminal: false,
@@ -353,9 +469,9 @@ export function classifyFailure(input: ClassifyFailureInput): ClassifiedError {
 }
 
 /** Classify a non-2xx HTTP response body (JSON or text). */
-export function classifyHttpFailure(status: number, bodyText: string): ClassifiedError {
+export function classifyHttpFailure(status: number, bodyText: string, headers?: ErrorHeaders): ClassifiedError {
   const parsed = parseMaybeJson(bodyText);
-  return classifyFailure({ status, payload: parsed, text: bodyText });
+  return classifyFailure({ status, payload: parsed, text: bodyText, headers });
 }
 
 /**
@@ -381,13 +497,26 @@ export function classifyStreamEvent(event: unknown): ClassifiedError | undefined
   const status = typeof rec.status === "number" ? rec.status : responseStatus;
 
   // An `error` event can be `{type:"error", error:{...}}` or `{type:"error", code, message}`.
-  const payload = responseRec?.error !== undefined ? { response: responseRec } : rec;
-  const classified = classifyFailure({ status, payload });
+  const payload = asRecord(responseRec?.error) !== undefined ? { response: responseRec } : rec;
+  const diagnosticContext = Object.assign(
+    {},
+    rec,
+    responseRec,
+    asRecord(rec.headers),
+    asRecord(responseRec?.headers),
+  );
+  const classified = classifyFailure({ status, payload, headers: diagnosticContext });
   if (classified.kind === "unknown") {
     const fallback = extractErrorInfo(rec);
-    const fallbackMessage = fallback.detail ?? fallback.description;
+    const fallbackMessage = redactedText(fallback.detail ?? fallback.description);
+    const fallbackRaw = redactedText(fallback.raw);
     if (fallbackMessage) {
-      return { ...classified, message: fallbackMessage, detail: fallbackMessage };
+      return {
+        ...classified,
+        message: fallbackMessage,
+        detail: fallbackMessage,
+        ...(fallbackRaw ? { raw: fallbackRaw } : {}),
+      };
     }
   }
   return classified;

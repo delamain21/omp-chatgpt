@@ -26,7 +26,7 @@ export interface VerifyIdTokenOptions {
   nonce?: string;
   /** Require the verified subject claim to equal this value. */
   expectedSubject?: string;
-  /** Restrict accepted JWT signing algorithms (e.g. ["RS256"] on refresh). */
+  /** Restrict accepted JWT signing algorithms to discovery-advertised or caller-supplied allowlists. */
   allowedAlgorithms?: readonly string[];
   fetch?: typeof fetch;
   signal?: AbortSignal;

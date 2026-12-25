@@ -48,10 +48,17 @@ const fresh = {
   access: "new-access", refresh: "new-refresh", expires: 100, scope: SIWC_SCOPE, authorizedAt: 25,
 };
 
+type TestOAuthCredential = OAuthCredential & {
+  sub?: string;
+  clientId?: string;
+  scope?: string;
+  planUsageEnabled?: boolean;
+};
+
 // Model only the four operations required by migration; native SQLite is exercised in siwc.test.ts.
-function pool(initial: OAuthCredential[] = [], disabled: DisabledCredentialSummary[] = []) {
+function pool(initial: TestOAuthCredential[] = [], disabled: DisabledCredentialSummary[] = []) {
   const rows: StoredAuthCredential[] = [];
-  const writes: OAuthCredential[] = [];
+  const writes: TestOAuthCredential[] = [];
   const credentials: MigrationCredentials = {
     async reload() {
       if (!rows.length) initial.forEach((credential, id) => rows.push({ id, provider: "chatgpt", credential, disabledCause: null }));

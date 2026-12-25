@@ -18,6 +18,8 @@ import type {
   RawSseEvent,
 } from "@oh-my-pi/pi-ai";
 import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createInitialAssistantMessage } from "@oh-my-pi/pi-ai/providers/assistant-stream";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import {
   assertPlanUsageEnabled,
@@ -78,7 +80,6 @@ type NativeStream = (
 ) => AssistantMessageEventStream;
 
 function attachErrorStatus(message: object, status: number): void {
-  if ("errorStatus" in message && message.errorStatus !== undefined) return;
   try {
     Object.defineProperty(message, "errorStatus", {
       value: status,
@@ -89,6 +90,26 @@ function attachErrorStatus(message: object, status: number): void {
   } catch {
     // AssistantMessage layouts without a configurable errorStatus keep the provider error text.
   }
+}
+
+const USAGE_LIMIT_CLASSIFICATION_MESSAGE = "ChatGPT request rejected by the upstream application.";
+
+function applyFailureClassification(message: AssistantMessage, classification: ClassifiedError): AssistantMessage {
+  const cloned: AssistantMessage = {
+    ...message,
+    stopReason: "error",
+    errorMessage: classification.message,
+  };
+  if (classification.status !== undefined) attachErrorStatus(cloned, classification.status);
+  if (classification.requestId !== undefined) cloned.requestId = classification.requestId;
+  if (classification.kind === "subscription_usage_limit") {
+    // Keep display diagnostics out of OMP's retry classifier. RetriesExhausted
+    // spends this model's budget but still permits a configured fallback chain.
+    cloned.errorClassificationMessage = USAGE_LIMIT_CLASSIFICATION_MESSAGE;
+    cloned.errorId = AIError.create(AIError.Flag.RetriesExhausted);
+    AIError.classifyMessage(cloned);
+  }
+  return cloned;
 }
 
 /**
@@ -103,7 +124,12 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
     let lastClassification: ClassifiedError | undefined;
 
     const baseOptions = options as unknown as NativeStreamOptions;
-    const planFetch = createPlanFetch({ fetch: baseOptions.fetch ?? fetch });
+    const planFetch = createPlanFetch({
+      fetch: baseOptions.fetch ?? fetch,
+      onFailure: classified => {
+        lastClassification = classified;
+      },
+    });
 
     const nativeModel: NativeStreamModel = {
       ...(model as unknown as NativeStreamModel),
@@ -111,6 +137,20 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
       baseUrl: PLAN_BASE_URL,
       preferWebsockets: false,
       remoteCompaction: { enabled: false },
+    };
+
+    const emitClassifiedFailure = (): boolean => {
+      const classification = lastClassification;
+      if (!classification || outer.done || baseOptions.signal?.aborted) return false;
+      const result = applyFailureClassification(
+        {
+          ...createInitialAssistantMessage(nativeModel.api, nativeModel.provider, nativeModel.id),
+          stopReason: "error",
+        },
+        classification,
+      );
+      outer.push({ type: "error", reason: "error", error: result });
+      return true;
     };
 
     const nativeOptions: NativeStreamOptions = {
@@ -133,7 +173,7 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
     try {
       inner = stream(nativeModel, context, nativeOptions);
     } catch (error) {
-      outer.fail(error);
+      if (!emitClassifiedFailure() && !outer.done) outer.fail(error);
       return outer;
     }
 
@@ -156,26 +196,16 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
             break;
           }
           outer.push(event);
-          if (outer.done) {
-            await closeInner();
-            return;
-          }
+          if (outer.done) return;
         }
         const baseResult: AssistantMessage = await inner.result();
-        if (outer.done) {
-          await closeInner();
-          return;
-        }
+        if (outer.done) return;
         const aborted =
           baseResult.stopReason === "aborted" ||
           (terminal?.type === "error" && terminal.reason === "aborted");
-        const classification = terminal?.type === "error" && !aborted ? lastClassification : undefined;
-        let result: AssistantMessage = baseResult;
-        if (classification) {
-          const cloned: AssistantMessage = { ...baseResult, errorMessage: classification.message };
-          if (classification.status !== undefined) attachErrorStatus(cloned, classification.status);
-          result = cloned;
-        }
+        const classification =
+          !aborted && (terminal?.type === "error" || terminal === undefined) ? lastClassification : undefined;
+        const result = classification ? applyFailureClassification(baseResult, classification) : baseResult;
         if (terminal?.type === "error") {
           if (classification) {
             outer.push({ type: "error", reason: aborted ? "aborted" : "error", error: result });
@@ -188,7 +218,9 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
           outer.end(result);
         }
       } catch (error) {
-        if (!outer.done) outer.fail(error);
+        if (!emitClassifiedFailure() && !outer.done) outer.fail(error);
+      } finally {
+        await closeInner();
       }
     })();
 
@@ -294,20 +326,29 @@ export default function chatGptPlanExtension(pi: ExtensionAPI): void {
   pi.registerProvider(PROVIDER_ID, createProviderConfig());
 
   let watcher: LogoutWatcher | undefined;
+  let watcherGeneration = 0;
   pi.on?.("session_start", async (_event, ctx) => {
+    const generation = ++watcherGeneration;
+    const previous = watcher;
+    watcher = undefined;
+    await previous?.stop();
+    if (generation !== watcherGeneration) return;
     const storage = ctx.modelRegistry?.authStorage;
     if (!storage?.credentials) return;
-    await watcher?.stop();
     watcher = watchLogouts(storage, message => ctx.ui?.notify?.(message, "warning"));
     try {
       await migrateLegacyStore(storage.credentials);
     } catch (error) {
-      ctx.ui?.notify?.(`ChatGPT migration failed; legacy file retained. ${conciseError(error)}`, "error");
+      if (generation === watcherGeneration) {
+        ctx.ui?.notify?.(`ChatGPT migration failed; legacy file retained. ${conciseError(error)}`, "error");
+      }
     }
   });
   pi.on?.("session_shutdown", async () => {
-    await watcher?.stop();
+    watcherGeneration += 1;
+    const current = watcher;
     watcher = undefined;
+    await current?.stop();
   });
 
   pi.registerCommand?.("chatgpt", {
