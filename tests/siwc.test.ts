@@ -27,18 +27,13 @@ import {
   clearJwksCache,
   createPkce,
   discoverOidc,
-  findAccountForCredential,
-  formatPlanStatus,
   hasPlanUsageScope,
   loginSiwc,
-  logoutSiwc,
   refreshSiwcCredential,
   requestTokenRefresh,
   revokeRefreshToken,
-  signOutCredential,
   verifyIdToken,
-  type LoginOptions,
-  type LogoutResult,
+  type CredentialLike,
   type PlanCredential,
   type RevokeResult,
 } from "../src/auth.js";
@@ -49,8 +44,6 @@ import {
   getOrCreateHostId,
   readStore,
   withAuthLock,
-  writeStoreAtomic,
-  type AuthStore,
 } from "../src/storage.js";
 import { classifyHttpFailure, classifyStreamEvent, redactSecrets } from "../src/errors.js";
 import {
@@ -352,7 +345,7 @@ async function startMockServer(): Promise<MockServer> {
 }
 
 interface RunLoginOptions {
-  mode?: "login" | "reconsent";
+  target?: { sub: string; clientId: string };
   callbackClientId?: string | null;
   stateMismatchFirst?: boolean;
   timeoutMs?: number;
@@ -360,9 +353,11 @@ interface RunLoginOptions {
 
 async function runLogin(mock: MockServer, options: RunLoginOptions = {}): Promise<PlanCredential> {
   const callbackClientId =
-    options.callbackClientId === undefined ? mock.state.issuedClientId : options.callbackClientId;
+    options.callbackClientId === undefined
+      ? options.target?.clientId ?? mock.state.issuedClientId
+      : options.callbackClientId;
   return loginSiwc({
-    mode: options.mode ?? "login",
+    ...(options.target ? { target: options.target } : {}),
     discoveryUrl: mock.discoveryUrl,
     fetch,
     timeoutMs: options.timeoutMs ?? 5_000,
@@ -483,8 +478,8 @@ async function withOpenAiFetchMock<T>(
       });
       return new Response(
         JSON.stringify({
-          access_token: "handler-access-token",
-          refresh_token: "handler-refresh-token",
+          access_token: `handler-access-token-${clientId}`,
+          refresh_token: `handler-refresh-token-${clientId}`,
           id_token: idToken,
           token_type: "Bearer",
           expires_in: 3600,
@@ -523,7 +518,7 @@ function expectZeroCostNoLongContext(models: PlanModelConfig[]): void {
 // ---------------------------------------------------------------------------
 
 describe("SIWC sign-in", () => {
-  test("initial sign-in uses dynamic_agent_client, PKCE S256, host ID, and 127.0.0.1 loopback", async () => {
+  test("initial sign-in uses dynamic_agent_client, PKCE S256, host ID, issued callback client_id, and 127.0.0.1 loopback", async () => {
     const mock = await startMockServer();
     try {
       const credential = await runLogin(mock, { stateMismatchFirst: true });
@@ -574,34 +569,16 @@ describe("SIWC sign-in", () => {
       expect(credential.clientId).toBe(mock.state.issuedClientId);
       expect(credential.accountId).toBe(accountIdOf(mock.state.sub, mock.state.issuedClientId));
       expect(credential.email).toBe(mock.state.email);
+      expect(credential.scope).toBe(SIWC_SCOPE);
       expect(credential.planUsageEnabled).toBe(true);
       expect(hasPlanUsageScope(credential.scope)).toBe(true);
       expect(credential.expires).toBeGreaterThan(Date.now());
-      expect(credential.idToken).toBeString();
+      expect(Object.hasOwn(credential, "idToken")).toBe(false);
 
       const store = await readStore();
       expect(store.hostId).toBe(hostId);
-      expect(store.accounts.length).toBe(1);
-      expect(store.accounts[0].sub).toBe(mock.state.sub);
-      expect(store.accounts[0].clientId).toBe(mock.state.issuedClientId);
-      expect(store.accounts[0].planUsageEnabled).toBe(true);
-      expect(store.pendingClient).toBeUndefined();
-      expect(store.active).toEqual({ sub: mock.state.sub, clientId: mock.state.issuedClientId });
-      expect(store.endpoints?.issuer).toBe(mock.baseUrl);
-      expect(store.endpoints?.tokenEndpoint).toBe(`${mock.baseUrl}/oauth/token`);
-      expect(store.endpoints?.revocationEndpoint).toBe(`${mock.baseUrl}/oauth/revoke`);
-      expect(store.endpoints?.jwksUri).toBe(`${mock.baseUrl}/jwks`);
-
-      const status = await formatPlanStatus();
-      expect(status).toContain("ChatGPT (chatgpt)");
-      expect(status).toContain(mock.state.email);
-      expect(status).toContain(mock.state.sub);
-      expect(status).toContain(mock.state.issuedClientId.slice(0, 14));
-      expect(status).not.toContain(mock.state.issuedClientId);
-      expect(status).not.toContain(mock.state.accessToken);
-      expect(status).not.toContain(mock.state.refreshToken);
-      expect(status).toContain("Plan usage scope: enabled");
-      expect(status).toContain(hostId);
+      expect(store.pendingClient?.clientId).toBe(mock.state.issuedClientId);
+      expect(store.pendingClient?.issuedAt).toBeGreaterThan(0);
 
       expect(path.basename(authFilePath())).toBe("chatgpt-auth.json");
       if (process.platform !== "win32") {
@@ -613,62 +590,129 @@ describe("SIWC sign-in", () => {
     }
   });
 
-  test("reauth uses issued client_id, omits agent_name_hint, includes id_token_hint; reconsent adds prompt=consent", async () => {
+  test("every normal login performs fresh dynamic registration and never reuses pendingClient or hints", async () => {
     const mock = await startMockServer();
     try {
-      const first = await runLogin(mock);
+      await runLogin(mock);
+      mock.state.issuedClientId = "oaiapp_second_registration";
       mock.state.accessToken = "access-second";
       mock.state.refreshToken = "refresh-second";
       const second = await runLogin(mock);
 
       expect(mock.authUrls.length).toBe(2);
-      const secondParams = mock.authUrls[1].searchParams;
-      expect(secondParams.get("client_id")).toBe(mock.state.issuedClientId);
-      expect(secondParams.has("agent_name_hint")).toBe(false);
-      expect(secondParams.get("id_token_hint")).toBe(first.idToken ?? "");
-      expect(secondParams.get("login_hint")).toBe(mock.state.email);
-      expect(secondParams.has("prompt")).toBe(false);
-      expect(secondParams.get("ext_agent_host_id")).toBe(mock.authUrls[0].searchParams.get("ext_agent_host_id"));
+      for (const authUrl of mock.authUrls) {
+        const params = authUrl.searchParams;
+        expect(params.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
+        expect(params.get("agent_name_hint")).toBe(AGENT_NAME_HINT);
+        expect(params.has("id_token_hint")).toBe(false);
+        expect(params.has("login_hint")).toBe(false);
+        expect(params.has("prompt")).toBe(false);
+      }
+      expect(mock.tokenRequests[1].get("client_id")).toBe("oaiapp_second_registration");
+      expect(second.clientId).toBe("oaiapp_second_registration");
+      expect(second.accountId).toBe(accountIdOf(mock.state.sub, "oaiapp_second_registration"));
       expect(second.access).toBe("access-second");
       expect(second.refresh).toBe("refresh-second");
-      expect(second.planUsageEnabled).toBe(true);
-      expect((await readStore()).accounts.length).toBe(1);
-
-      mock.state.accessToken = "access-third";
-      mock.state.refreshToken = "refresh-third";
-      const third = await runLogin(mock, { mode: "reconsent" });
-      const thirdParams = mock.authUrls[2].searchParams;
-      expect(thirdParams.get("client_id")).toBe(mock.state.issuedClientId);
-      expect(thirdParams.has("agent_name_hint")).toBe(false);
-      expect(thirdParams.get("prompt")).toBe("consent");
-      expect(thirdParams.get("id_token_hint")).toBe(second.idToken ?? "");
-      expect(third.access).toBe("access-third");
-      expect(third.planUsageEnabled).toBe(true);
-      const store = await readStore();
-      expect(store.accounts.length).toBe(1);
-      expect(store.accounts[0].accessToken).toBe("access-third");
-      expect(store.accounts[0].refreshToken).toBe("refresh-third");
+      expect((await readStore()).pendingClient?.clientId).toBe("oaiapp_second_registration");
     } finally {
       await mock.close();
     }
   });
 
-  test("callback returning a different client_id than the selected account is rejected", async () => {
+  test("targeted reconsent uses target client_id and prompt=consent, allows matching or omitted callback client_id, and rejects mismatch", async () => {
     const mock = await startMockServer();
     try {
       const first = await runLogin(mock);
-      await expect(runLogin(mock, { callbackClientId: "oaiapp_someone_else" })).rejects.toThrow(/does not match/i);
+      const target = { sub: first.sub, clientId: first.clientId };
+      const pendingBefore = (await readStore()).pendingClient;
+
+      mock.state.accessToken = "access-reconsent-1";
+      mock.state.refreshToken = "refresh-reconsent-1";
+      const matched = await runLogin(mock, { target });
+      expect(mock.authUrls.length).toBe(2);
+      const matchedParams = mock.authUrls[1].searchParams;
+      expect(matchedParams.get("client_id")).toBe(target.clientId);
+      expect(matchedParams.has("agent_name_hint")).toBe(false);
+      expect(matchedParams.has("id_token_hint")).toBe(false);
+      expect(matchedParams.has("login_hint")).toBe(false);
+      expect(matchedParams.get("prompt")).toBe("consent");
+      expect(mock.tokenRequests[1].get("client_id")).toBe(target.clientId);
+      expect(matched.clientId).toBe(target.clientId);
+      expect(matched.accountId).toBe(target.sub + ":" + target.clientId);
+      expect((await readStore()).pendingClient).toEqual(pendingBefore);
+
+      mock.state.accessToken = "access-reconsent-2";
+      mock.state.refreshToken = "refresh-reconsent-2";
+      const omitted = await runLogin(mock, { target, callbackClientId: null });
+      expect(mock.state.lastCallbackStatus).toBe(200);
+      const omittedParams = mock.authUrls[2].searchParams;
+      expect(omittedParams.get("client_id")).toBe(target.clientId);
+      expect(omittedParams.get("prompt")).toBe("consent");
+      expect(mock.tokenRequests[2].get("client_id")).toBe(target.clientId);
+      expect(omitted.clientId).toBe(target.clientId);
+      expect(omitted.access).toBe("access-reconsent-2");
+      expect((await readStore()).pendingClient).toEqual(pendingBefore);
+
+      const tokenCallsBefore = mock.tokenRequests.length;
+      await expect(runLogin(mock, { target, callbackClientId: "oaiapp_someone_else" })).rejects.toThrow(/does not match/i);
       expect(mock.state.lastCallbackStatus).toBe(400);
-      const store = await readStore();
-      expect(store.accounts.length).toBe(1);
-      expect(store.accounts[0].accessToken).toBe(first.access);
-      expect(store.active?.clientId).toBe(mock.state.issuedClientId);
+      expect(mock.tokenRequests.length).toBe(tokenCallsBefore);
+      expect((await readStore()).pendingClient).toEqual(pendingBefore);
+
+      await expect(
+        runLogin(mock, { target: { sub: first.sub, clientId: DYNAMIC_CLIENT_ID } }),
+      ).rejects.toThrow(/issued client_id/i);
     } finally {
       await mock.close();
     }
   });
 
-  test("failed token exchange retains the issued client_id and the next sign-in reuses it", async () => {
+  test("targeted reconsent rejects subject mismatch and leaves the sidecar unchanged", async () => {
+    const mock = await startMockServer();
+    try {
+      const first = await runLogin(mock);
+      const target = { sub: first.sub, clientId: first.clientId };
+      const beforeRaw = await fsp.readFile(authFilePath(), "utf8");
+
+      mock.state.idTokenOverrides = { sub: "different-user-sub" };
+      await expect(runLogin(mock, { target })).rejects.toThrow(/subject mismatch/i);
+      expect(await fsp.readFile(authFilePath(), "utf8")).toBe(beforeRaw);
+
+      mock.state.idTokenOverrides = undefined;
+      mock.state.accessToken = "access-reconsent-ok";
+      mock.state.refreshToken = "refresh-reconsent-ok";
+      const reconsented = await runLogin(mock, { target });
+      expect(reconsented.sub).toBe(first.sub);
+      expect(reconsented.clientId).toBe(first.clientId);
+      expect(reconsented.access).toBe("access-reconsent-ok");
+      expect((await readStore()).pendingClient?.clientId).toBe(first.clientId);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("normal sign-in rejects missing or non-issued callback client_id before exchange", async () => {
+    const mock = await startMockServer();
+    try {
+      await expect(runLogin(mock, { callbackClientId: null })).rejects.toThrow(/issued client_id/i);
+      expect(mock.state.lastCallbackStatus).toBe(400);
+      expect(mock.tokenRequests.length).toBe(0);
+      expect((await readStore()).pendingClient).toBeUndefined();
+
+      await expect(runLogin(mock, { callbackClientId: DYNAMIC_CLIENT_ID })).rejects.toThrow(/issued client_id/i);
+      expect(mock.state.lastCallbackStatus).toBe(400);
+      expect(mock.tokenRequests.length).toBe(0);
+      expect((await readStore()).pendingClient).toBeUndefined();
+
+      const credential = await runLogin(mock);
+      expect(credential.clientId).toBe(mock.state.issuedClientId);
+      expect((await readStore()).pendingClient?.clientId).toBe(mock.state.issuedClientId);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("failed token exchange retains the issued client_id in the sidecar and the next login still registers fresh", async () => {
     const mock = await startMockServer();
     try {
       const hostId = await getOrCreateHostId();
@@ -682,29 +726,33 @@ describe("SIWC sign-in", () => {
       let store = await readStore();
       expect(store.hostId).toBe(hostId);
       expect(store.pendingClient?.clientId).toBe("oaiapp_survive_123");
-      expect(store.accounts.length).toBe(0);
+      const failedRaw = await fsp.readFile(authFilePath(), "utf8");
+      expect(failedRaw).not.toContain(mock.state.accessToken);
+      expect(failedRaw).not.toContain(mock.state.refreshToken);
 
       mock.state.tokenError = undefined;
+      mock.state.issuedClientId = "oaiapp_retry_456";
+      mock.state.accessToken = "access-retry";
+      mock.state.refreshToken = "refresh-retry";
       const credential = await runLogin(mock);
       expect(mock.authUrls.length).toBe(2);
       const retryParams = mock.authUrls[1].searchParams;
-      expect(retryParams.get("client_id")).toBe("oaiapp_survive_123");
-      expect(retryParams.has("agent_name_hint")).toBe(false);
+      expect(retryParams.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
+      expect(retryParams.get("agent_name_hint")).toBe(AGENT_NAME_HINT);
       expect(retryParams.has("id_token_hint")).toBe(false);
-      expect(credential.clientId).toBe("oaiapp_survive_123");
-      expect(credential.accountId).toBe(accountIdOf(mock.state.sub, "oaiapp_survive_123"));
+      expect(mock.tokenRequests[1].get("client_id")).toBe("oaiapp_retry_456");
+      expect(credential.clientId).toBe("oaiapp_retry_456");
+      expect(credential.accountId).toBe(accountIdOf(mock.state.sub, "oaiapp_retry_456"));
 
       store = await readStore();
       expect(store.hostId).toBe(hostId);
-      expect(store.pendingClient).toBeUndefined();
-      expect(store.accounts.length).toBe(1);
-      expect(store.accounts[0].clientId).toBe("oaiapp_survive_123");
+      expect(store.pendingClient?.clientId).toBe("oaiapp_retry_456");
     } finally {
       await mock.close();
     }
   });
 
-  test("missing chatgpt.tokens.use.direct blocks inference and reconsent triggers prompt=consent", async () => {
+  test("missing chatgpt.tokens.use.direct blocks inference and targeted reconsent with prompt=consent restores it", async () => {
     const mock = await startMockServer();
     try {
       mock.state.tokenScope = "openid profile email offline_access resource.invoke";
@@ -713,22 +761,135 @@ describe("SIWC sign-in", () => {
       expect(hasPlanUsageScope(credential.scope)).toBe(false);
       expect(() => assertPlanUsageEnabled(credential)).toThrow(PlanScopeRequiredError);
       expect(() => assertPlanUsageEnabled(credential)).toThrow(/\/chatgpt reconsent/);
-      expect((await readStore()).accounts[0].planUsageEnabled).toBe(false);
 
       mock.state.tokenScope = SIWC_SCOPE;
-      const reconsented = await runLogin(mock, { mode: "reconsent" });
+      const reconsented = await runLogin(mock, {
+        target: { sub: credential.sub, clientId: credential.clientId },
+      });
       expect(mock.authUrls.length).toBe(2);
       const params = mock.authUrls[1].searchParams;
       expect(params.get("prompt")).toBe("consent");
-      expect(params.get("client_id")).toBe(mock.state.issuedClientId);
+      expect(params.get("client_id")).toBe(credential.clientId);
       expect(params.has("agent_name_hint")).toBe(false);
       expect(reconsented.planUsageEnabled).toBe(true);
       expect(hasPlanUsageScope(reconsented.scope)).toBe(true);
       expect(() => assertPlanUsageEnabled(reconsented)).not.toThrow();
-      expect((await readStore()).accounts[0].planUsageEnabled).toBe(true);
     } finally {
       await mock.close();
     }
+  });
+
+  test("multi-user and multi-workspace registrations stay independent for stateless refresh", async () => {
+    const mock = await startMockServer();
+    try {
+      mock.state.sub = "user-a";
+      mock.state.email = "a@example.com";
+      mock.state.issuedClientId = "oaiapp_user_a_1";
+      mock.state.accessToken = "access-a1";
+      mock.state.refreshToken = "refresh-a1";
+      const a1 = await runLogin(mock);
+
+      mock.state.issuedClientId = "oaiapp_user_a_2";
+      mock.state.accessToken = "access-a2";
+      mock.state.refreshToken = "refresh-a2";
+      const a2 = await runLogin(mock);
+
+      mock.state.sub = "user-b";
+      mock.state.email = "b@example.com";
+      mock.state.issuedClientId = "oaiapp_user_b_1";
+      mock.state.accessToken = "access-b1";
+      mock.state.refreshToken = "refresh-b1";
+      const b1 = await runLogin(mock);
+
+      expect(mock.authUrls.length).toBe(3);
+      for (const authUrl of mock.authUrls) {
+        expect(authUrl.searchParams.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
+        expect(authUrl.searchParams.get("agent_name_hint")).toBe(AGENT_NAME_HINT);
+      }
+      expect(a1.accountId).toBe(accountIdOf("user-a", "oaiapp_user_a_1"));
+      expect(a2.accountId).toBe(accountIdOf("user-a", "oaiapp_user_a_2"));
+      expect(b1.accountId).toBe(accountIdOf("user-b", "oaiapp_user_b_1"));
+      expect(a1.accountId).not.toBe(a2.accountId);
+      expect(a2.accountId).not.toBe(b1.accountId);
+      expect((await readStore()).pendingClient?.clientId).toBe("oaiapp_user_b_1");
+
+      mock.state.refreshBehavior = (form) => {
+        const clientId = form.get("client_id") ?? "";
+        return {
+          status: 200,
+          body: {
+            access_token: `rotated-access-${clientId}`,
+            refresh_token: `rotated-refresh-${clientId}`,
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: SIWC_SCOPE,
+          },
+        };
+      };
+      const refreshedA = await refreshSiwcCredential(
+        { ...a1, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      const refreshedB = await refreshSiwcCredential(
+        { ...b1, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      expect(refreshedA.accountId).toBe(a1.accountId);
+      expect(refreshedA.sub).toBe("user-a");
+      expect(refreshedA.clientId).toBe("oaiapp_user_a_1");
+      expect(refreshedA.access).toBe("rotated-access-oaiapp_user_a_1");
+      expect(refreshedA.refresh).toBe("rotated-refresh-oaiapp_user_a_1");
+      expect(refreshedB.accountId).toBe(b1.accountId);
+      expect(refreshedB.sub).toBe("user-b");
+      expect(refreshedB.clientId).toBe("oaiapp_user_b_1");
+      expect(refreshedB.access).toBe("rotated-access-oaiapp_user_b_1");
+      expect(refreshedB.refresh).toBe("rotated-refresh-oaiapp_user_b_1");
+      expect(mock.refreshRequests[0].get("refresh_token")).toBe("refresh-a1");
+      expect(mock.refreshRequests[1].get("refresh_token")).toBe("refresh-b1");
+
+      const rawText = await fsp.readFile(authFilePath(), "utf8");
+      expect(rawText).not.toContain("rotated-access");
+      expect(rawText).not.toContain("rotated-refresh");
+      expect(rawText).not.toContain("user-a");
+      expect(rawText).not.toContain("user-b");
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("legacy v1 sidecar with accounts fails safely without being overwritten", async () => {
+    const legacy = {
+      version: 1,
+      hostId: "urn:uuid:99999999-9999-4999-8999-999999999999",
+      accounts: [
+        {
+          sub: "legacy-sub",
+          clientId: "oaiapp_legacy_123",
+          planUsageEnabled: true,
+          accessToken: "legacy-access",
+          refreshToken: "legacy-refresh",
+          expiresAt: Date.now() + 60_000,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      active: { sub: "legacy-sub", clientId: "oaiapp_legacy_123" },
+    };
+    const raw = JSON.stringify(legacy, null, 2);
+    await fsp.writeFile(authFilePath(), raw, "utf8");
+    let fetchCalls = 0;
+    const failingFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("login must fail before network");
+    }) as unknown as typeof fetch;
+    await expect(
+      loginSiwc({
+        discoveryUrl: "https://issuer.example/.well-known/openid-configuration",
+        fetch: failingFetch,
+      }),
+    ).rejects.toThrow(/interactive OMP|migrate/i);
+    expect(fetchCalls).toBe(0);
+    expect(await fsp.readFile(authFilePath(), "utf8")).toBe(raw);
   });
 });
 
@@ -737,78 +898,49 @@ describe("SIWC sign-in", () => {
 // ---------------------------------------------------------------------------
 
 describe("ID token verification", () => {
-  test("nonce mismatch is rejected and no credentials are stored", async () => {
+  test("nonce mismatch is rejected, keeps the pending registration, and stores no tokens", async () => {
     const mock = await startMockServer();
     try {
       mock.state.idTokenOverrides = { nonce: "wrong-nonce-value" };
       await expect(runLogin(mock)).rejects.toThrow(/nonce mismatch/i);
       const store = await readStore();
-      expect(store.accounts.length).toBe(0);
       expect(store.pendingClient?.clientId).toBe(mock.state.issuedClientId);
+      const rawText = await fsp.readFile(authFilePath(), "utf8");
+      expect(rawText).not.toContain(mock.state.accessToken);
+      expect(rawText).not.toContain(mock.state.refreshToken);
 
       mock.state.idTokenOverrides = undefined;
       const credential = await runLogin(mock);
       expect(credential.planUsageEnabled).toBe(true);
-      expect((await readStore()).accounts.length).toBe(1);
+      expect((await readStore()).pendingClient?.clientId).toBe(mock.state.issuedClientId);
     } finally {
       await mock.close();
     }
   });
 
-  test("audience mismatch and invalid signatures are rejected", async () => {
+  test("audience mismatch and invalid signatures are rejected without leaking tokens to the sidecar", async () => {
     const mock = await startMockServer();
     try {
       mock.state.idTokenOverrides = { aud: "some-other-client" };
       await expect(runLogin(mock)).rejects.toThrow(/audience mismatch/i);
-      expect((await readStore()).accounts.length).toBe(0);
 
-      await fsp.rm(authFilePath(), { force: true });
       mock.state.idTokenOverrides = { wrongKey: true };
       await expect(runLogin(mock)).rejects.toThrow(/signature verification failed/i);
-      expect((await readStore()).accounts.length).toBe(0);
 
-      await fsp.rm(authFilePath(), { force: true });
       mock.state.idTokenOverrides = { tamper: true };
       await expect(runLogin(mock)).rejects.toThrow(/signature verification failed/i);
-      expect((await readStore()).accounts.length).toBe(0);
+
+      const rawText = await fsp.readFile(authFilePath(), "utf8");
+      expect(rawText).not.toContain(mock.state.accessToken);
+      expect(rawText).not.toContain(mock.state.refreshToken);
+      expect(rawText).not.toContain(mock.state.email);
+      expect(rawText).not.toContain(mock.state.sub);
     } finally {
       await mock.close();
     }
   });
 
-  test("re-login with a different subject is rejected and leaves stored credentials unchanged", async () => {
-    const mock = await startMockServer();
-    try {
-      const first = await runLogin(mock);
-      const before = await readStore();
-      const original = before.accounts[0];
-      expect(original.sub).toBe(mock.state.sub);
-      expect(original.accessToken).toBe(first.access);
-
-      mock.state.idTokenOverrides = { sub: "different-user-sub" };
-      mock.state.accessToken = "should-not-replace-access";
-      mock.state.refreshToken = "should-not-replace-refresh";
-      await expect(runLogin(mock)).rejects.toThrow(/subject mismatch/i);
-
-      const after = await readStore();
-      expect(after.accounts.length).toBe(1);
-      expect(after.accounts[0].sub).toBe(mock.state.sub);
-      expect(after.accounts[0].clientId).toBe(mock.state.issuedClientId);
-      expect(after.accounts[0].accessToken).toBe(original.accessToken);
-      expect(after.accounts[0].refreshToken).toBe(original.refreshToken);
-      expect(after.accounts[0].idToken).toBe(original.idToken);
-      expect(after.accounts[0].planUsageEnabled).toBe(true);
-      expect(after.active).toEqual({ sub: mock.state.sub, clientId: mock.state.issuedClientId });
-      // The auth URL for the re-login attempted reauthorization with the saved client id.
-      const reauthParams = mock.authUrls[1].searchParams;
-      expect(reauthParams.get("client_id")).toBe(mock.state.issuedClientId);
-      expect(reauthParams.has("agent_name_hint")).toBe(false);
-    } finally {
-      await mock.close();
-    }
-  });
-
-  test("verifyIdToken accepts ES256 JWKS signatures, caches JWKS, and rejects expired tokens", async () => {
+  test("verifyIdToken accepts ES256 JWKS signatures, caches JWKS, restricts algorithms, and rejects expired tokens", async () => {
     const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const ecJwk = {
       ...(ec.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
@@ -872,6 +1004,35 @@ describe("ID token verification", () => {
         nonce: "ec-nonce",
       });
       expect(jwksHits).toBe(1);
+      await expect(
+        verifyIdToken({
+          idToken: token,
+          jwksUri,
+          issuer: "https://issuer.example",
+          clientId: "oaiapp_ec_client_1",
+          nonce: "ec-nonce",
+          allowedAlgorithms: ["RS256"],
+        }),
+      ).rejects.toThrow(/not allowed/i);
+      await expect(
+        verifyIdToken({
+          idToken: token,
+          jwksUri,
+          issuer: "https://issuer.example",
+          clientId: "oaiapp_ec_client_1",
+          nonce: "ec-nonce",
+          expectedSubject: "other-sub",
+        }),
+      ).rejects.toThrow(/subject mismatch/i);
+      const expected = await verifyIdToken({
+        idToken: token,
+        jwksUri,
+        issuer: "https://issuer.example",
+        clientId: "oaiapp_ec_client_1",
+        expectedSubject: "ec-user-sub",
+      });
+      expect(expected.sub).toBe("ec-user-sub");
+      expect(jwksHits).toBe(1);
 
       const expired = signEcToken({ ...payload, exp: nowSec - 3600 });
       await expect(
@@ -894,7 +1055,7 @@ describe("ID token verification", () => {
     }
   });
 
-  test("verifyIdToken enforces multi-audience azp, numeric claims, clock skew, and refreshes JWKS on signature failure", async () => {
+  test("verifyIdToken enforces multi-audience azp, numeric claims, clock skew, optional nonce, and refreshes JWKS on signature failure", async () => {
     const otherPublicJwk = {
       ...(otherRsa.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
       kid: "test-key-1",
@@ -967,6 +1128,20 @@ describe("ID token verification", () => {
     await expect(verify(baseClaims, staticFetch, { clockSkewSec: Number.NaN })).rejects.toThrow(/clockSkewSec/i);
     await expect(verify(baseClaims, staticFetch, { clockSkewSec: 300 })).resolves.toMatchObject({ sub: "user-sub-1" });
     await expect(verify(baseClaims, staticFetch, { clockSkewSec: 301 })).rejects.toThrow(/clockSkewSec/i);
+    await expect(verify({ ...baseClaims, nonce: "other-nonce" }, staticFetch, { nonce: undefined })).resolves.toMatchObject({
+      sub: "user-sub-1",
+    });
+    const { nonce: _nonce, ...claimsWithoutNonce } = baseClaims;
+    await expect(verify(claimsWithoutNonce, staticFetch, { nonce: undefined })).resolves.toMatchObject({ sub: "user-sub-1" });
+    await expect(verify(claimsWithoutNonce, staticFetch)).rejects.toThrow(/nonce mismatch/i);
+    await expect(verify(baseClaims, staticFetch, { allowedAlgorithms: ["RS256"] })).resolves.toMatchObject({
+      sub: "user-sub-1",
+    });
+    await expect(verify(baseClaims, staticFetch, { allowedAlgorithms: ["ES256"] })).rejects.toThrow(/not allowed/i);
+    await expect(verify(baseClaims, staticFetch, { expectedSubject: "user-sub-1" })).resolves.toMatchObject({
+      sub: "user-sub-1",
+    });
+    await expect(verify(baseClaims, staticFetch, { expectedSubject: "other-sub" })).rejects.toThrow(/subject mismatch/i);
     expect(staticCalls).toBeGreaterThan(0);
   });
 
@@ -1012,71 +1187,53 @@ describe("ID token verification", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. Serialized refresh and revocation
+// 3. Stateless refresh and revocation
 // ---------------------------------------------------------------------------
 
 describe("refresh and logout", () => {
-  test("concurrent refresh rotates once under the lock, reuses fresh storage, recovers stale locks, and maps invalid_grant", async () => {
+  test("stateless refresh rotates using only credentials and OIDC without reading or writing the sidecar", async () => {
     const mock = await startMockServer();
     try {
       const credential = await runLogin(mock);
-      await withAuthLock(async () => {
-        const store = await readStore();
-        store.accounts[0].expiresAt = Date.now() - 1_000;
-        await writeStoreAtomic(store);
+      const sidecarBefore = await fsp.readFile(authFilePath(), "utf8");
+
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-rotated-1",
+          refresh_token: "refresh-rotated-1",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
+        },
       });
-      mock.state.refreshBehavior = async () => {
-        return {
-          status: 200,
-          body: {
-            access_token: "access-rotated-1",
-            refresh_token: "refresh-rotated-1",
-            token_type: "Bearer",
-            expires_in: 3600,
-            scope: SIWC_SCOPE,
-          },
-        };
-      };
-      const staleInput = { ...credential, expires: Date.now() - 1_000 };
-      const results = await Promise.all([
-        refreshSiwcCredential(staleInput, { fetch }),
-        refreshSiwcCredential(staleInput, { fetch }),
-        refreshSiwcCredential(staleInput, { fetch }),
-        refreshSiwcCredential(staleInput, { fetch }),
-      ]);
+      const refreshed = await refreshSiwcCredential(
+        { ...credential, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
       expect(mock.state.refreshCalls).toBe(1);
-      for (const result of results) {
-        expect(result.access).toBe("access-rotated-1");
-        expect(result.refresh).toBe("refresh-rotated-1");
-        expect(result.expires).toBeGreaterThan(Date.now());
-        expect(result.scope).toBe(SIWC_SCOPE);
-        expect(result.planUsageEnabled).toBe(true);
-      }
       expect(mock.refreshRequests.length).toBe(1);
       const refreshForm = mock.refreshRequests[0];
       expect(refreshForm.get("grant_type")).toBe("refresh_token");
-      expect(refreshForm.get("client_id")).toBe(mock.state.issuedClientId);
-      expect(refreshForm.get("refresh_token")).toBe(mock.state.refreshToken);
+      expect(refreshForm.get("client_id")).toBe(credential.clientId);
+      expect(refreshForm.get("refresh_token")).toBe(credential.refresh);
       expect(refreshForm.get("resource")).toBe(SIWC_RESOURCE);
       expect(refreshForm.has("client_secret")).toBe(false);
 
-      let store = await readStore();
-      expect(store.accounts[0].accessToken).toBe("access-rotated-1");
-      expect(store.accounts[0].refreshToken).toBe("refresh-rotated-1");
-      expect(store.accounts[0].scope).toBe(SIWC_SCOPE);
+      expect(refreshed.access).toBe("access-rotated-1");
+      expect(refreshed.refresh).toBe("refresh-rotated-1");
+      expect(refreshed.expires).toBeGreaterThan(Date.now());
+      expect(refreshed.scope).toBe(SIWC_SCOPE);
+      expect(refreshed.planUsageEnabled).toBe(true);
+      expect(refreshed.accountId).toBe(credential.accountId);
+      expect(refreshed.sub).toBe(credential.sub);
+      expect(refreshed.clientId).toBe(credential.clientId);
+      expect(refreshed.email).toBe(credential.email);
+      expect(Object.hasOwn(refreshed, "idToken")).toBe(false);
+      expect(await fsp.readFile(authFilePath(), "utf8")).toBe(sidecarBefore);
 
-      // A later caller still holding the pre-rotation credential sees the stored fresh token, no network call.
-      const already = await refreshSiwcCredential(staleInput, { fetch });
-      expect(already.access).toBe("access-rotated-1");
-      expect(already.refresh).toBe("refresh-rotated-1");
-      expect(mock.state.refreshCalls).toBe(1);
-
-      // Stale lock recovery.
-      await withAuthLock(async () => {
-        const current = await readStore();
-        current.accounts[0].expiresAt = Date.now() - 1_000;
-        await writeStoreAtomic(current);
-      });
+      // Corrupt/inaccessible JSON must not affect stateless refresh.
+      await fsp.writeFile(authFilePath(), "{not-valid-json", "utf8");
       mock.state.refreshBehavior = async () => ({
         status: 200,
         body: {
@@ -1084,81 +1241,284 @@ describe("refresh and logout", () => {
           refresh_token: "refresh-rotated-2",
           token_type: "Bearer",
           expires_in: 3600,
-          scope: SIWC_SCOPE,
         },
       });
-      const lockPath = authLockPath();
-      const oldTime = new Date(Date.now() - 120_000);
-      await fsp.writeFile(
-        lockPath,
-        JSON.stringify({ pid: 999_999, hostname: os.hostname(), token: "stale-token", createdAt: oldTime.getTime() }),
-      );
-      await fsp.utimes(lockPath, oldTime, oldTime);
-      const recovered = await refreshSiwcCredential(already, { fetch });
-      expect(recovered.access).toBe("access-rotated-2");
-      expect(recovered.refresh).toBe("refresh-rotated-2");
-      expect(mock.state.refreshCalls).toBe(2);
-      await expect(fsp.access(lockPath)).rejects.toThrow();
-
-      // invalid_grant maps to a clear reauthorize error, clears tokens, preserves client_id.
-      await withAuthLock(async () => {
-        const current = await readStore();
-        current.accounts[0].expiresAt = Date.now() - 1_000;
-        await writeStoreAtomic(current);
+      const inherited = await refreshSiwcCredential(refreshed, {
+        fetch,
+        discoveryUrl: mock.discoveryUrl,
       });
-      mock.state.refreshBehavior = async () => ({
-        status: 400,
-        body: { error: "invalid_grant", error_description: "refresh token reused" },
-      });
-      let caught: unknown;
-      try {
-        await refreshSiwcCredential(recovered, { fetch });
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
-      const reauthError = caught as ReauthorizeRequiredError;
-      expect(reauthError.message).toContain("Reauthorization required");
-      expect(reauthError.message).toContain("invalid_grant");
-      expect(reauthError.message).toContain("refresh token reused");
-      expect(reauthError.clientId).toBe(mock.state.issuedClientId);
-      store = await readStore();
-      expect(store.accounts[0].clientId).toBe(mock.state.issuedClientId);
-      expect(store.accounts[0].refreshToken).toBeUndefined();
-      expect(store.accounts[0].accessToken).toBeUndefined();
-      expect(store.accounts[0].needsReauth).toBe(true);
-
-      // needsReauth fails fast without another token-endpoint call.
-      const callsBefore = mock.state.refreshCalls;
-      await expect(refreshSiwcCredential(recovered, { fetch })).rejects.toThrow(/Reauthorization required/i);
-      expect(mock.state.refreshCalls).toBe(callsBefore);
+      expect(inherited.access).toBe("access-rotated-2");
+      expect(inherited.refresh).toBe("refresh-rotated-2");
+      expect(inherited.scope).toBe(SIWC_SCOPE);
+      expect(inherited.planUsageEnabled).toBe(true);
+      expect(await fsp.readFile(authFilePath(), "utf8")).toBe("{not-valid-json");
     } finally {
       await mock.close();
     }
   });
 
-  test("invalid_client maps to a registration error preserving client_id", async () => {
+  test("refresh keeps the plan grant immutable and fails closed when an explicit scope loses chatgpt.tokens.use.direct", async () => {
     const mock = await startMockServer();
     try {
+      const credential = await runLogin(mock);
+
       mock.state.refreshBehavior = async () => ({
-        status: 401,
-        body: { error: "invalid_client", error_description: "unknown client id" },
+        status: 200,
+        body: {
+          access_token: "access-scoped",
+          refresh_token: "refresh-scoped",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
+        },
+      });
+      const sameScope = await refreshSiwcCredential(
+        { ...credential, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      expect(sameScope.scope).toBe(SIWC_SCOPE);
+      expect(sameScope.planUsageEnabled).toBe(true);
+
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-lost",
+          refresh_token: "refresh-lost",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "openid profile email offline_access resource.invoke",
+        },
       });
       let caught: unknown;
       try {
-        await requestTokenRefresh(`${mock.baseUrl}/oauth/token`, {
-          clientId: "oaiapp_bad_client",
-          refreshToken: "refresh-token-x",
-          fetch,
-        });
+        await refreshSiwcCredential(sameScope, { fetch, discoveryUrl: mock.discoveryUrl });
       } catch (error) {
         caught = error;
       }
-      expect(caught).toBeInstanceOf(RegistrationConfigError);
-      const registrationError = caught as RegistrationConfigError;
+      expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
+      const reauthError = caught as ReauthorizeRequiredError;
+      expect(reauthError.message).toContain("invalid_grant");
+      expect(reauthError.message).toContain(PLAN_USAGE_SCOPE);
+      expect(reauthError.clientId).toBe(credential.clientId);
+
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-empty-scope",
+          refresh_token: "refresh-empty-scope",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "",
+        },
+      });
+      await expect(
+        refreshSiwcCredential(sameScope, { fetch, discoveryUrl: mock.discoveryUrl }),
+      ).rejects.toThrow(/invalid_grant/i);
+
+      const metadataOnly = {
+        access: credential.access,
+        refresh: credential.refresh,
+        expires: Date.now() - 1_000,
+        accountId: credential.accountId,
+        sub: credential.sub,
+        clientId: credential.clientId,
+        scope: "openid profile email offline_access resource.invoke",
+        planUsageEnabled: false,
+      };
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-metadata-only",
+          refresh_token: "refresh-metadata-only",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
+        },
+      });
+      const immutable = await refreshSiwcCredential(metadataOnly, {
+        fetch,
+        discoveryUrl: mock.discoveryUrl,
+      });
+      expect(immutable.scope).toBe("openid profile email offline_access resource.invoke");
+      expect(immutable.planUsageEnabled).toBe(false);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("rotating refresh requires a new refresh_token in the response", async () => {
+    const mock = await startMockServer();
+    try {
+      const credential = await runLogin(mock);
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-without-rotation",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
+        },
+      });
+      let caught: unknown;
+      try {
+        await refreshSiwcCredential(
+          { ...credential, expires: Date.now() - 1_000 },
+          { fetch, discoveryUrl: mock.discoveryUrl },
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
+      expect((caught as Error).message).toContain("invalid_grant");
+      expect((caught as Error).message).toContain("rotated refresh_token");
+      expect((caught as ReauthorizeRequiredError).clientId).toBe(credential.clientId);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("refresh validates a present ID token with RS256 only, JWKS claims, and no nonce", async () => {
+    const mock = await startMockServer();
+    try {
+      const credential = await runLogin(mock);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const claims = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+        iss: mock.baseUrl,
+        aud: credential.clientId,
+        sub: credential.sub,
+        email: "refreshed@example.com",
+        iat: nowSec,
+        exp: nowSec + 600,
+        ...overrides,
+      });
+      const refreshWithIdToken = async (idToken: string | undefined, input: CredentialLike = credential) => {
+        mock.state.refreshBehavior = async () => ({
+          status: 200,
+          body: {
+            access_token: "access-with-id",
+            refresh_token: "refresh-with-id",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: SIWC_SCOPE,
+            ...(idToken ? { id_token: idToken } : {}),
+          },
+        });
+        return refreshSiwcCredential(
+          { ...input, expires: Date.now() - 1_000 },
+          { fetch, discoveryUrl: mock.discoveryUrl },
+        );
+      };
+
+      const omitted = await refreshWithIdToken(undefined);
+      expect(omitted.email).toBe(credential.email);
+      expect(Object.hasOwn(omitted, "idToken")).toBe(false);
+
+      const valid = await refreshWithIdToken(signRs256(claims({ azp: credential.clientId })));
+      expect(valid.email).toBe("refreshed@example.com");
+      expect(valid.accountId).toBe(credential.accountId);
+      expect(Object.hasOwn(valid, "idToken")).toBe(false);
+
+      const ignoredNonce = await refreshWithIdToken(signRs256(claims({ nonce: "not-required" })));
+      expect(ignoredNonce.access).toBe("access-with-id");
+
+      await expect(refreshWithIdToken(signRs256(claims({ azp: "other-client" })))).rejects.toThrow(/azp/i);
+      await expect(
+        refreshWithIdToken(signRs256(claims({ aud: [credential.clientId, "other-aud"] }))),
+      ).rejects.toThrow(/azp/i);
+      await expect(refreshWithIdToken(signRs256(claims({ aud: "oaiapp_other" })))).rejects.toThrow(/audience/i);
+      await expect(
+        refreshWithIdToken(signRs256(claims({ iss: "https://wrong-issuer.example" }))),
+      ).rejects.toThrow(/issuer/i);
+      await expect(refreshWithIdToken(signRs256(claims({ exp: nowSec - 3600 })))).rejects.toThrow(/expired/i);
+      await expect(refreshWithIdToken(signRs256(claims({ sub: "other-sub" })))).rejects.toThrow(/subject mismatch/i);
+      await expect(refreshWithIdToken(signRs256(claims({ sub: undefined })))).rejects.toThrow(/subject/i);
+      await expect(
+        refreshWithIdToken(signRs256(claims(), otherRsa.privateKey)),
+      ).rejects.toThrow(/signature verification failed/i);
+
+      const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+      const esHeader = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT", kid: "test-key-1" })).toString("base64url");
+      const esPayload = Buffer.from(JSON.stringify(claims())).toString("base64url");
+      const esInput = `${esHeader}.${esPayload}`;
+      const esSignature = cryptoSign("sha256", Buffer.from(esInput), {
+        key: ec.privateKey,
+        dsaEncoding: "ieee-p1363",
+      }).toString("base64url");
+      await expect(refreshWithIdToken(`${esInput}.${esSignature}`)).rejects.toThrow(/not allowed/i);
+
+      // Composite accountId-only rows resolve the same subject and client_id.
+      const partial = await refreshWithIdToken(signRs256(claims()), {
+        accountId: credential.accountId,
+        refresh: credential.refresh,
+        scope: credential.scope,
+        planUsageEnabled: credential.planUsageEnabled,
+      });
+      expect(partial.accountId).toBe(credential.accountId);
+      expect(partial.sub).toBe(credential.sub);
+      expect(partial.clientId).toBe(credential.clientId);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("grant errors map to terminal invalid_grant messages, including nested codes, while invalid_client stays a registration error", async () => {
+    const mock = await startMockServer();
+    try {
+      const credential = await runLogin(mock);
+      const refreshWithError = async (status: number, body: unknown): Promise<unknown> => {
+        mock.state.refreshBehavior = async () => ({ status, body });
+        try {
+          await refreshSiwcCredential(
+            { ...credential, expires: Date.now() - 1_000 },
+            { fetch, discoveryUrl: mock.discoveryUrl },
+          );
+          return undefined;
+        } catch (error) {
+          return error;
+        }
+      };
+
+      const grantCases: Array<{ body: unknown; code: string; detail?: RegExp }> = [
+        { body: { error: "invalid_grant", error_description: "refresh token reused" }, code: "invalid_grant", detail: /refresh token reused/i },
+        { body: { error: { code: "refresh_token_reused", message: "already used" } }, code: "refresh_token_reused", detail: /already used/i },
+        {
+          body: { error: "invalid_grant", detail: { code: "refresh_token_invalidated", message: "revoked by admin" } },
+          code: "refresh_token_invalidated",
+          detail: /revoked by admin/i,
+        },
+        { body: { error: "token_expired" }, code: "token_expired" },
+        { body: { error: "refresh_token_expired" }, code: "refresh_token_expired" },
+        { body: { error: "invalid_refresh_token" }, code: "invalid_refresh_token" },
+      ];
+      for (const testCase of grantCases) {
+        const caught = await refreshWithError(400, testCase.body);
+        expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
+        const reauthError = caught as ReauthorizeRequiredError;
+        expect(reauthError.message).toContain("invalid_grant");
+        expect(reauthError.message).toContain(testCase.code);
+        if (testCase.detail) expect(reauthError.message).toMatch(testCase.detail);
+        expect(reauthError.clientId).toBe(credential.clientId);
+      }
+
+      const invalidClient = await refreshWithError(401, {
+        error: { code: "invalid_client", message: "unknown client id" },
+      });
+      expect(invalidClient).toBeInstanceOf(RegistrationConfigError);
+      const registrationError = invalidClient as RegistrationConfigError;
       expect(registrationError.message).toContain("invalid_client");
-      expect(registrationError.message).toContain("--forget-client");
-      expect(registrationError.clientId).toBe("oaiapp_bad_client");
+      expect(registrationError.message).toContain("unknown client id");
+      expect(registrationError.message).toMatch(/register again/i);
+      expect(registrationError.clientId).toBe(credential.clientId);
+
+      const transient = await refreshWithError(500, {
+        error: "server_error",
+        error_description: "temporarily unavailable",
+      });
+      expect(transient).not.toBeInstanceOf(ReauthorizeRequiredError);
+      expect(transient).not.toBeInstanceOf(RegistrationConfigError);
+      expect((transient as Error).message).toContain("server_error");
+      expect((transient as Error).message).not.toContain("invalid_grant");
+      expect(transient).toMatchObject({ status: 500 });
     } finally {
       await mock.close();
     }
@@ -1209,6 +1569,24 @@ describe("refresh and logout", () => {
     expect((caught as Error).message).not.toContain("short-code-secret");
     expect((caught as Error).message).toContain("[redacted]");
 
+    caught = undefined;
+    try {
+      await requestTokenRefresh("https://issuer.example/oauth/token", {
+        clientId: "oaiapp_redact",
+        refreshToken: "echoed-secret-token",
+        fetch: tokenFetch(400, {
+          error: "invalid_grant",
+          error_description: "server rejected echoed-secret-token",
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
+    expect((caught as Error).message).toContain("invalid_grant");
+    expect((caught as Error).message).toContain("[redacted]");
+    expect((caught as Error).message).not.toContain("echoed-secret-token");
+
     const revoke = await revokeRefreshToken({
       revocationEndpoint: "https://issuer.example/oauth/revoke",
       clientId: "oaiapp_redact",
@@ -1229,79 +1607,43 @@ describe("refresh and logout", () => {
     expect(revoke.error).not.toContain("short-revoke-secret");
   });
 
-  test("logout revokes refresh token with bounded retry, preserves host ID, and reauth omits id_token_hint", async () => {
+  test("revokeRefreshToken retries transient failures with bounded backoff and does not retry 4xx", async () => {
     const mock = await startMockServer();
     try {
-      const credential = await runLogin(mock);
-      const hostId = (await readStore()).hostId;
       mock.state.revokeBehavior = (_form, call) =>
         call < 3 ? { status: 500, body: { error: "server_error" } } : { status: 200, body: {} };
-      const result: LogoutResult = await logoutSiwc({ fetch, revokeBackoffMs: [1, 1] });
+      const result: RevokeResult = await revokeRefreshToken({
+        revocationEndpoint: `${mock.baseUrl}/oauth/revoke`,
+        clientId: "oaiapp_revoke",
+        token: "refresh-revoke",
+        fetch,
+        maxAttempts: 3,
+        backoffMs: [1, 1],
+      });
       expect(mock.revokeRequests.length).toBe(3);
       for (const form of mock.revokeRequests) {
-        expect(form.get("token")).toBe(credential.refresh);
-        expect(form.get("client_id")).toBe(credential.clientId);
+        expect(form.get("token")).toBe("refresh-revoke");
+        expect(form.get("client_id")).toBe("oaiapp_revoke");
         expect(form.get("token_type_hint")).toBe("refresh_token");
       }
-      expect(result.revoked.length).toBe(1);
-      expect(result.revoked[0].ok).toBe(true);
-      expect(result.revoked[0].attempts).toBe(3);
-      expect(result.hostId).toBe(hostId);
-      expect(result.forgotClient).toBe(false);
+      expect(result).toEqual({ ok: true, attempts: 3, status: 200 });
 
-      let store = await readStore();
-      expect(store.hostId).toBe(hostId);
-      expect(store.accounts.length).toBe(1);
-      expect(store.accounts[0].clientId).toBe(credential.clientId);
-      expect(store.accounts[0].accessToken).toBeUndefined();
-      expect(store.accounts[0].refreshToken).toBeUndefined();
-      expect(store.accounts[0].idToken).toBeUndefined();
-      expect(store.accounts[0].expiresAt).toBe(0);
-      expect(store.accounts[0].planUsageEnabled).toBe(false);
-      expect(store.accounts[0].signedOutAt).toBeGreaterThan(0);
+      mock.state.revokeBehavior = () => ({ status: 503, body: { error: "still_down" } });
+      const failed: RevokeResult = await revokeRefreshToken({
+        revocationEndpoint: `${mock.baseUrl}/oauth/revoke`,
+        clientId: "oaiapp_revoke",
+        token: "refresh-revoke",
+        fetch,
+        maxAttempts: 3,
+        backoffMs: [1, 1],
+      });
+      expect(failed.ok).toBe(false);
+      expect(failed.attempts).toBe(3);
+      expect(failed.status).toBe(503);
 
-      // Re-login after logout keeps the issued client_id, omits agent_name_hint and id_token_hint.
-      mock.state.accessToken = "access-after-logout";
-      mock.state.refreshToken = "refresh-after-logout";
-      await runLogin(mock);
-      const reauthParams = mock.authUrls[1].searchParams;
-      expect(reauthParams.get("client_id")).toBe(credential.clientId);
-      expect(reauthParams.has("agent_name_hint")).toBe(false);
-      expect(reauthParams.has("id_token_hint")).toBe(false);
-
-      // Always-failing revocation is bounded and still clears local tokens.
-      mock.state.revokeBehavior = () => ({ status: 500, body: { error: "still_down" } });
-      const failed: LogoutResult = await logoutSiwc({ fetch, revokeBackoffMs: [1, 1] });
-      expect(failed.revoked.length).toBe(1);
-      expect(failed.revoked[0].ok).toBe(false);
-      expect(failed.revoked[0].attempts).toBe(3);
-      expect(failed.forgotClient).toBe(false);
-      store = await readStore();
-      expect(store.accounts[0].refreshToken).toBeUndefined();
-      expect(store.hostId).toBe(hostId);
-
-      // logout --forget-client resets the issued client mapping while preserving host ID.
-      mock.state.revokeBehavior = () => ({ status: 200, body: {} });
-      await runLogin(mock);
-      const forgot: LogoutResult = await logoutSiwc({ fetch, forgetClient: true, revokeBackoffMs: [1, 1] });
-      expect(forgot.forgotClient).toBe(true);
-      expect(forgot.hostId).toBe(hostId);
-      const forgotStore = await readStore();
-      expect(forgotStore.hostId).toBe(hostId);
-      expect(forgotStore.accounts.length).toBe(0);
-      expect(forgotStore.pendingClient).toBeUndefined();
-      expect(forgotStore.active).toBeUndefined();
-
-      await runLogin(mock);
-      const freshParams = mock.authUrls[mock.authUrls.length - 1].searchParams;
-      expect(freshParams.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
-      expect(freshParams.get("agent_name_hint")).toBe(AGENT_NAME_HINT);
-      expect(freshParams.get("ext_agent_host_id")).toBe(hostId);
-
-      // Direct revocation helper: 4xx is not retried.
       let calls = 0;
       const nonRetryable: RevokeResult = await revokeRefreshToken({
-        revocationEndpoint: `${mock.baseUrl}/oauth/revoke`,
+        revocationEndpoint: "https://issuer.example/oauth/revoke",
         clientId: "oaiapp_x",
         token: "refresh-x",
         fetch: (async () => {
@@ -1314,6 +1656,16 @@ describe("refresh and logout", () => {
       expect(nonRetryable.ok).toBe(false);
       expect(nonRetryable.attempts).toBe(1);
       expect(calls).toBe(1);
+
+      const empty: RevokeResult = await revokeRefreshToken({
+        revocationEndpoint: "https://issuer.example/oauth/revoke",
+        clientId: "oaiapp_x",
+        token: "",
+        fetch: (async () => {
+          throw new Error("empty token must not fetch");
+        }) as unknown as typeof fetch,
+      });
+      expect(empty).toEqual({ ok: true, attempts: 0 });
     } finally {
       await mock.close();
     }
@@ -1374,135 +1726,138 @@ describe("refresh and logout", () => {
     expect(entries.some((name) => name.includes(".stale."))).toBe(false);
   });
 
-  test("refresh rejects signed-out accounts without caller-token fallback; credential lookup never leaks across accounts", async () => {
-    const now = Date.now();
-    await writeStoreAtomic({
-      version: 1,
-      hostId: "urn:uuid:11111111-1111-4111-8111-111111111111",
-      accounts: [
-        {
-          sub: "user-sub-1",
-          clientId: "oaiapp_signed_out",
-          email: "plan-user@example.com",
-          planUsageEnabled: false,
-          signedOutAt: now,
-          expiresAt: 0,
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-      active: { sub: "user-sub-1", clientId: "oaiapp_signed_out" },
-    });
+  test("refresh rejects unusable credentials before network and resolves composite accountId-only rows", async () => {
     let fetchCalls = 0;
     const noFetch = (async () => {
       fetchCalls += 1;
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
+
     let caught: unknown;
     try {
       await refreshSiwcCredential(
-        { sub: "user-sub-1", clientId: "oaiapp_signed_out", refresh: "caller-supplied-refresh" },
-        { fetch: noFetch, lockTimeoutMs: 1_000 },
+        { sub: "user-sub-1", clientId: "oaiapp_x", refresh: "", scope: SIWC_SCOPE, planUsageEnabled: true },
+        { fetch: noFetch },
       );
     } catch (error) {
       caught = error;
     }
     expect(caught).toBeInstanceOf(ReauthorizeRequiredError);
-    expect((caught as Error).message).toMatch(/signed out/i);
-    expect(fetchCalls).toBe(0);
-    const stored = await readStore();
-    expect(stored.accounts[0].refreshToken).toBeUndefined();
-    expect(stored.accounts[0].accessToken).toBeUndefined();
+    expect((caught as Error).message).toContain("invalid_grant");
 
-    const store: AuthStore = {
-      version: 1,
-      hostId: "urn:uuid:11111111-1111-4111-8111-111111111111",
-      accounts: [
-        {
-          sub: "a",
-          clientId: "oaiapp_a",
-          planUsageEnabled: true,
-          expiresAt: now + 60_000,
-          createdAt: now,
-          updatedAt: now + 1,
+    await expect(
+      refreshSiwcCredential({ refresh: "refresh-only", scope: SIWC_SCOPE, planUsageEnabled: true }, { fetch: noFetch }),
+    ).rejects.toThrow(/invalid_grant/i);
+    await expect(
+      refreshSiwcCredential(
+        { sub: "user-sub-1", clientId: DYNAMIC_CLIENT_ID, refresh: "refresh", scope: SIWC_SCOPE, planUsageEnabled: true },
+        { fetch: noFetch },
+      ),
+    ).rejects.toThrow(/invalid_grant/i);
+    expect(fetchCalls).toBe(0);
+
+    const mock = await startMockServer();
+    try {
+      const full = await runLogin(mock);
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "access-partial",
+          refresh_token: "refresh-partial",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
         },
+      });
+      const partial = await refreshSiwcCredential(
         {
-          sub: "b",
-          clientId: "oaiapp_b",
-          planUsageEnabled: true,
-          expiresAt: now + 60_000,
-          createdAt: now,
-          updatedAt: now + 2,
+          accountId: full.accountId,
+          refresh: full.refresh,
+          expires: Date.now() - 1_000,
+          scope: full.scope,
+          planUsageEnabled: full.planUsageEnabled,
+          email: full.email,
         },
-      ],
-      active: { sub: "a", clientId: "oaiapp_a" },
-    };
-    expect(findAccountForCredential(store, { sub: "missing" })).toBeUndefined();
-    expect(findAccountForCredential(store, { clientId: "oaiapp_missing" })).toBeUndefined();
-    expect(findAccountForCredential(store, { accountId: "missing:oaiapp_missing" })).toBeUndefined();
-    expect(findAccountForCredential(store, { sub: "a", clientId: "oaiapp_b" })).toBeUndefined();
-    expect(findAccountForCredential(store, {})?.sub).toBe("a");
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      expect(partial.accountId).toBe(full.accountId);
+      expect(partial.sub).toBe(full.sub);
+      expect(partial.clientId).toBe(full.clientId);
+      expect(partial.access).toBe("access-partial");
+      expect(partial.refresh).toBe("refresh-partial");
+      expect(partial.email).toBe(full.email);
+    } finally {
+      await mock.close();
+    }
   });
 
-  test("signOutCredential clears local tokens under lock and revokes outside the lock, without touching other accounts", async () => {
-    const now = Date.now();
-    const hostId = "urn:uuid:22222222-2222-4222-8222-222222222222";
-    await writeStoreAtomic({
-      version: 1,
-      hostId,
-      accounts: [
-        {
-          sub: "user-sub-1",
-          clientId: "oaiapp_signout",
-          email: "plan-user@example.com",
-          planUsageEnabled: true,
-          accessToken: "access-signout",
-          refreshToken: "refresh-signout",
-          idToken: "id-signout",
-          scope: SIWC_SCOPE,
-          expiresAt: now + 60_000,
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-      active: { sub: "user-sub-1", clientId: "oaiapp_signout" },
-      endpoints: {
-        issuer: "https://auth.openai.com",
-        authorizationEndpoint: DEFAULT_AUTHORIZATION_ENDPOINT,
-        tokenEndpoint: DEFAULT_TOKEN_ENDPOINT,
-        revocationEndpoint: "https://mock.example/oauth/revoke",
-        jwksUri: "https://mock.example/jwks",
-      },
-    });
-    let calls = 0;
-    const revokeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls += 1;
-      expect(String(input)).toBe("https://mock.example/oauth/revoke");
-      expect(init?.method).toBe("POST");
-      const headers = new Headers(init?.headers);
-      expect(headers.get("content-type")).toBe("application/x-www-form-urlencoded");
-      expect(init?.signal).toBeInstanceOf(AbortSignal);
-      const form = new URLSearchParams(String(init?.body));
-      expect(form.get("token")).toBe("refresh-signout");
-      expect(form.get("client_id")).toBe("oaiapp_signout");
-      expect(form.get("token_type_hint")).toBe("refresh_token");
-      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
-    }) as unknown as typeof fetch;
-    await signOutCredential({ sub: "user-sub-1", clientId: "oaiapp_signout" }, { fetch: revokeFetch });
-    expect(calls).toBe(1);
-    let stored = await readStore();
-    expect(stored.hostId).toBe(hostId);
-    expect(stored.accounts[0].accessToken).toBeUndefined();
-    expect(stored.accounts[0].refreshToken).toBeUndefined();
-    expect(stored.accounts[0].idToken).toBeUndefined();
-    const signedOutAt = stored.accounts[0].signedOutAt;
-    expect(signedOutAt).toBeGreaterThan(0);
+  test("sidecar contains no tokens or account data after login, failed exchange, or refresh", async () => {
+    const mock = await startMockServer();
+    try {
+      const credential = await runLogin(mock);
+      const raw = JSON.parse(await fsp.readFile(authFilePath(), "utf8"));
+      expect(raw.version).toBe(2);
+      expect(raw.hostId).toBe((await readStore()).hostId);
+      const pending = raw.pendingClient;
+      expect(pending).toEqual({
+        clientId: credential.clientId,
+        issuedAt: expect.any(Number),
+      });
+      const keys = Object.keys(raw);
+      for (const forbidden of [
+        "accounts",
+        "active",
+        "endpoints",
+        "access",
+        "refresh",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "scope",
+        "planUsageEnabled",
+      ]) {
+        expect(keys).not.toContain(forbidden);
+      }
+      const sidecarText = await fsp.readFile(authFilePath(), "utf8");
+      expect(sidecarText).not.toContain(credential.access);
+      expect(sidecarText).not.toContain(credential.refresh);
+      expect(sidecarText).not.toContain(credential.email ?? "");
+      expect(sidecarText).not.toContain(credential.sub);
 
-    await signOutCredential({ sub: "other-sub", clientId: "oaiapp_other" }, { fetch: revokeFetch });
-    expect(calls).toBe(1);
-    stored = await readStore();
-    expect(stored.accounts[0].signedOutAt).toBe(signedOutAt);
-    expect(stored.accounts.length).toBe(1);
+      mock.state.refreshBehavior = async () => ({
+        status: 200,
+        body: {
+          access_token: "sidecar-rotated-access",
+          refresh_token: "sidecar-rotated-refresh",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: SIWC_SCOPE,
+        },
+      });
+      await refreshSiwcCredential(
+        { ...credential, expires: Date.now() - 1_000 },
+        { fetch, discoveryUrl: mock.discoveryUrl },
+      );
+      const afterRefresh = await fsp.readFile(authFilePath(), "utf8");
+      expect(afterRefresh).toBe(sidecarText);
+      expect(afterRefresh).not.toContain("sidecar-rotated-access");
+      expect(afterRefresh).not.toContain("sidecar-rotated-refresh");
+
+      mock.state.tokenError = { status: 400, body: { error: "invalid_grant" } };
+      mock.state.issuedClientId = "oaiapp_failed_777";
+      await expect(runLogin(mock)).rejects.toThrow(/invalid_grant/i);
+      const afterFailure = JSON.parse(await fsp.readFile(authFilePath(), "utf8"));
+      expect(afterFailure.pendingClient).toEqual({
+        clientId: "oaiapp_failed_777",
+        issuedAt: expect.any(Number),
+      });
+      const afterFailureText = await fsp.readFile(authFilePath(), "utf8");
+      expect(afterFailureText).not.toContain(mock.state.accessToken);
+      expect(afterFailureText).not.toContain(mock.state.refreshToken);
+      expect(afterFailureText).not.toContain(credential.sub);
+    } finally {
+      await mock.close();
+    }
   });
 });
 
@@ -1606,6 +1961,7 @@ describe("errors and transport safety", () => {
       truncation: "auto",
       user: "user-1",
       previous_response_id: "resp_prev",
+      conversation: { id: "conv_previous_account" },
       keep_me: "yes",
     };
     const sanitized = sanitizeResponsesPayload(payload) as Record<string, unknown>;
@@ -1619,6 +1975,7 @@ describe("errors and transport safety", () => {
       "truncation",
       "user",
       "previous_response_id",
+      "conversation",
     ]) {
       expect(Object.hasOwn(sanitized, field)).toBe(false);
     }
@@ -1958,7 +2315,7 @@ describe("extension entrypoint", () => {
     const mod = await import("../src/index.ts");
     interface RegisteredCommand {
       description?: string;
-      handler: (args: string, ctx: unknown) => Promise<string>;
+      handler: (args: string, ctx: unknown) => Promise<void>;
     }
     const providers: Array<{ id: string; config: Record<string, unknown> }> = [];
     const commands: Array<{ name: string; definition: RegisteredCommand }> = [];
@@ -1985,19 +2342,29 @@ describe("extension entrypoint", () => {
     expect(typeof config.fetchDynamicModels).toBe("function");
     const oauth = config.oauth as {
       name?: string;
-      login: (providerOrCallbacks?: unknown, maybeCallbacks?: unknown, maybeSignal?: unknown) => Promise<unknown>;
-      refreshToken: (credential: unknown, signal?: AbortSignal) => Promise<unknown>;
+      login: (callbacks: unknown) => Promise<unknown>;
+      refreshToken: (credential: unknown, signal?: AbortSignal, reason?: string) => Promise<unknown>;
       getApiKey: (credential: Record<string, unknown>) => string;
-      signOut: (credential: unknown) => Promise<void>;
+      modifyModels: (models: unknown[], credential: unknown) => unknown[];
     };
     expect(oauth.name).toBe("ChatGPT");
     expect(typeof oauth.login).toBe("function");
     expect(typeof oauth.refreshToken).toBe("function");
-    expect(typeof oauth.signOut).toBe("function");
+    const other = { provider: "unrelated", id: "other", preferWebsockets: true };
+    const plan = { provider: PLAN_PROVIDER_ID, id: "shared", preferWebsockets: true };
+    const projected = oauth.modifyModels([other, plan], { planUsageEnabled: false });
+    expect(projected[0]).toBe(other);
+    expect(projected[1]).toEqual({
+      ...plan, baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false },
+    });
+    expect(projected.length).toBe(2);
+    // Headless trial registration has neither session hooks nor command UI.
+    const headless: string[] = [];
+    mod.default({ registerProvider(id: string) { headless.push(id); } } as never);
+    expect(headless).toEqual(["chatgpt"]);
     const abortedLogin = new AbortController();
     abortedLogin.abort();
     await expect(oauth.login({ signal: abortedLogin.signal })).rejects.toThrow(/cancelled/i);
-    await expect(oauth.login(PLAN_PROVIDER_ID, { signal: abortedLogin.signal })).rejects.toThrow(/cancelled/i);
     expect(() => oauth.getApiKey({ access: "token", scope: "openid profile", planUsageEnabled: false })).toThrow(
       PlanScopeRequiredError,
     );
@@ -2078,12 +2445,19 @@ describe("extension entrypoint", () => {
     // Command surface exists and status works without credentials.
     expect(commands.length).toBe(1);
     expect(commands[0].name).toBe("chatgpt");
-    const status = await commands[0].definition.handler("status", { ui: { notify: () => {} } });
+    async function runCommand(args: string, registry: object = { authStorage: { credentials: { list: () => [] } } }) {
+      const messages: string[] = [];
+      await commands[0].definition.handler(args, {
+        ui: { notify: (message: string) => messages.push(message) },
+        modelRegistry: registry,
+      });
+      return messages.join("\n");
+    }
+    const status = await runCommand("status");
     expect(status).toContain("not signed in");
-    expect(status).toContain("Host ID");
     expect(status).toContain("curated fallback (count: 9)");
     expect(status).toContain("live /v1/models not checked yet");
-    const usage = await commands[0].definition.handler("bogus", {});
+    const usage = await runCommand("bogus");
     expect(usage).toContain("Usage: /chatgpt status");
 
     // Status diagnostics surface live discovery metadata without printing the token.
@@ -2103,7 +2477,7 @@ describe("extension entrypoint", () => {
         { status: 200, headers: { "content-type": "application/json" } },
       )) as unknown as typeof fetch;
     await fetchPlanModels("secret-token-value", { baseUrl: "https://mock.example/v1", fetch: liveFetch });
-    const liveStatus = await commands[0].definition.handler("status", { ui: { notify: () => {} } });
+    const liveStatus = await runCommand("status");
     expect(liveStatus).toContain("live /v1/models (count: 1, HTTP 200)");
     expect(liveStatus).not.toContain("Model IDs:");
     expect(liveStatus).not.toContain("secret-token-value");
@@ -2116,10 +2490,7 @@ describe("extension entrypoint", () => {
         await fetchPlanModels("secret-token-value", { baseUrl: "https://mock.example/v1", fetch: liveFetch });
       },
     };
-    const liveModelsReply = await commands[0].definition.handler("models", {
-      ui: { notify: () => {} },
-      modelRegistry: liveRegistry,
-    });
+    const liveModelsReply = await runCommand("models", liveRegistry);
     expect(liveModelsReply).toContain("ChatGPT model cache refreshed.");
     expect(liveModelsReply).toContain("live /v1/models (count: 1, HTTP 200)");
     expect(liveModelsReply).toContain("Model IDs: gpt-6.3-astra");
@@ -2143,10 +2514,7 @@ describe("extension entrypoint", () => {
       }
     }
     const registry = new RegistryMirror();
-    const modelsReply = await commands[0].definition.handler("models", {
-      ui: { notify: () => {} },
-      modelRegistry: registry,
-    });
+    const modelsReply = await runCommand("models", registry);
     expect(modelsReply).toContain("ChatGPT model cache refreshed.");
     expect(modelsReply).toContain("curated fallback (count: 9)");
     expect(modelsReply).toContain("HTTP 500: models failure");
@@ -2154,9 +2522,7 @@ describe("extension entrypoint", () => {
     expect(modelsReply).not.toContain("secret-token-value");
     expect(registry.calls).toEqual([{ providers: [PLAN_PROVIDER_ID], strategy: "online" }]);
 
-    const unavailableReply = await commands[0].definition.handler("models", {
-      ui: { notify: () => {} },
-    });
+    const unavailableReply = await runCommand("models");
     expect(unavailableReply).toContain("refresh is unavailable");
     expect(unavailableReply).toContain("curated fallback (count: 9)");
     expect(unavailableReply).toContain("Model IDs: gpt-6.3-astra, gpt-6.2-astra");
@@ -2284,279 +2650,154 @@ describe("extension entrypoint", () => {
     throwOnStream = false;
     expect(outerD.done).toBe(true);
     await expect(outerD.result()).rejects.toThrow("native sync boom");
+  });
 
-    class CredentialsMirror {
-      #owner = true;
-      rows: Array<{ id?: number }> = [];
-      upserts: Array<{ provider: string; credential: Record<string, unknown> }> = [];
-      removedIds: number[] = [];
-      failUpsert = false;
-      failRemoveId: number | undefined;
-      constructor(rows: Array<{ id?: number }> = []) {
-        this.rows = rows;
+  test("native SQLite login, targeted consent, rotation, status and one-of-two deletion", async () => {
+    // OMP resolves its config and dotenv roots at import time, before opening SQLite.
+    const isolated = {
+      HOME: tempDir, USERPROFILE: tempDir, OMP_PROFILE: "", PI_PROFILE: "", PI_CONFIG_DIR: ".test-omp",
+      XDG_DATA_HOME: tempDir, XDG_STATE_HOME: tempDir, XDG_CACHE_HOME: tempDir, XDG_CONFIG_HOME: tempDir,
+      // Windows holds the native library open until process exit. Cache the
+      // dependency alongside its package, never inside the temporary agent directory.
+      PI_NATIVES_DIR: path.resolve(import.meta.dir, "../node_modules/.cache/omp-chatgpt-natives"),
+    };
+    const prior = new Map(Object.keys(isolated).map(key => [key, process.env[key]]));
+    Object.assign(process.env, isolated);
+    try {
+      const { AuthStorage } = await import("@oh-my-pi/pi-ai/auth-storage");
+      const { registerOAuthProvider, unregisterOAuthProvider } = await import("@oh-my-pi/pi-ai/oauth");
+      const { default: extension } = await import("../src/index.ts");
+      const storage = await AuthStorage.create(path.join(tempDir, "agent.db"));
+      const hooks: Record<string, (...args: unknown[]) => Promise<void>> = {};
+      let command!: (args: string, ctx: unknown) => Promise<void>;
+      try {
+        extension({
+          registerProvider(id, config) { registerOAuthProvider({ id, ...config.oauth! }); },
+          registerCommand(_name, config) { command = config.handler; },
+          on(name, hook) { hooks[name] = hook; },
+        } as Parameters<typeof extension>[0]);
+        await storage.credentials.reload();
+        await withOpenAiFetchMock({}, async (calls, realFetch, authState) => {
+          const registry = { authStorage: storage };
+          const messages: string[] = [];
+          const revokeForms = () => calls.filter(c => c.url === DEFAULT_REVOCATION_ENDPOINT)
+            .map(c => Object.fromEntries(new URLSearchParams(c.body)));
+          const accounts = () => storage.credentials.list("chatgpt");
+          let pick: number | undefined = 1;
+          const clientIds = ["oaiapp_personal", "oaiapp_team", "oaiapp_third", "oaiapp_fourth"];
+          let issued = 0;
+          const authorize = async (url: URL) => {
+            authState.lastUrl = url;
+            const callback = new URL(url.searchParams.get("redirect_uri")!);
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            callback.searchParams.set("code", "test-code");
+            const client = url.searchParams.get("client_id")!;
+            callback.searchParams.set("client_id", client === DYNAMIC_CLIENT_ID ? clientIds[issued++] : client);
+            await realFetch(callback);
+          };
+          const ctx = {
+            modelRegistry: registry,
+            ui: {
+              notify(message: string) {
+                messages.push(message);
+                if (message.includes(DEFAULT_AUTHORIZATION_ENDPOINT)) void authorize(extractUrlFromNotify(message));
+              },
+              async select(_title: string, labels: string[]) {
+                return pick === undefined ? undefined : labels[pick];
+              },
+            },
+          };
+          const login = () => storage.oauth.login("chatgpt", {
+            onAuth: ({ url }) => authorize(new URL(url)),
+            onPrompt: async () => { throw new Error("unexpected prompt"); },
+          });
+          await hooks.session_start({}, ctx);
+          await login();
+          const host = authState.lastUrl!.searchParams.get("ext_agent_host_id");
+          await login();
+          expect(authState.lastUrl!.searchParams.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
+          expect(authState.lastUrl!.searchParams.get("ext_agent_host_id")).toBe(host);
+          await storage.credentials.reload();
+          const [personal, team] = accounts();
+          expect(accounts().map(row => row.credential.accountId)).toEqual([
+            "user-sub-1:oaiapp_personal", "user-sub-1:oaiapp_team",
+          ]);
+          await command("status", ctx);
+          const status = messages.at(-1)!;
+          expect(status).toContain("oaiapp_personal");
+          expect(status).toContain("oaiapp_team");
+          expect(status).not.toContain("handler-access-token");
+          expect(status).not.toContain("handler-refresh-token");
+          pick = undefined;
+          await command("logout", ctx);
+          await command("reconsent", ctx);
+          expect(accounts()).toHaveLength(2);
+          expect(calls.filter(c => c.url === DEFAULT_TOKEN_ENDPOINT)).toHaveLength(2);
+          pick = 1;
+          await command("reconsent", ctx);
+          expect(messages.at(-1)).toContain("Reconsent complete");
+          const params = authState.lastUrl!.searchParams;
+          expect(params.get("client_id")).toBe("oaiapp_team");
+          expect(params.get("ext_agent_host_id")).toBe(host);
+          expect(params.get("prompt")).toBe("consent");
+          expect(params.has("agent_name_hint")).toBe(false);
+          expect(params.has("id_token_hint")).toBe(false);
+          expect(accounts().map(row => row.id)).toEqual([personal.id, team.id]);
+
+          // Native refresh passes (credentials, signal, reason), then merges a fixed allowlist.
+          await fsp.unlink(authFilePath());
+          await storage.oauth.refresh(team.id, undefined, { reason: "auth-recovery" });
+          await storage.credentials.reload();
+          expect(accounts()[1].credential).toMatchObject({
+            sub: "user-sub-1", clientId: "oaiapp_team", refresh: "handler-refreshed-refresh",
+          });
+          expect(revokeForms()).toEqual([]);
+          await storage.oauth.signOut("chatgpt", team.id);
+          await hooks.session_shutdown({}, ctx);
+          expect(revokeForms()).toEqual([{
+            client_id: "oaiapp_team", token: "handler-refreshed-refresh", token_type_hint: "refresh_token",
+          }]);
+          expect(accounts()).toEqual([personal]);
+
+          await hooks.session_start({}, ctx);
+          await login();
+          pick = 0;
+          await command("logout", ctx);
+          expect(accounts().map(row => row.credential.accountId)).toEqual(["user-sub-1:oaiapp_third"]);
+          expect(revokeForms()[1]).toEqual({
+            client_id: "oaiapp_personal", token: "handler-refresh-token-oaiapp_personal", token_type_hint: "refresh_token",
+          });
+          await login();
+          const beforeFailure = accounts();
+          const originalFetch = globalThis.fetch;
+          globalThis.fetch = (async (input, init) => {
+            if (String(input) !== DEFAULT_TOKEN_ENDPOINT) return originalFetch(input, init);
+            return Response.json({ error: "refresh_token_invalidated" }, { status: 400 });
+          }) as typeof fetch;
+          try {
+            // The SQLite lease owner records the provider error on the tombstone
+            // and reports the removed row, not the original error, to the caller.
+            await expect(storage.oauth.refresh(beforeFailure[0].id)).rejects.toThrow(/no longer exists/i);
+            const disabled = await storage.credentials.listDisabled("chatgpt");
+            expect(disabled.find(row => row.id === beforeFailure[0].id)?.cause).toContain("refresh_token_invalidated");
+          } finally {
+            globalThis.fetch = originalFetch;
+          }
+          expect(accounts()).toEqual([beforeFailure[1]]);
+          expect((await storage.oauth.access("chatgpt"))?.accountId).toBe("user-sub-1:oaiapp_fourth");
+          await hooks.session_shutdown({}, ctx);
+          expect(revokeForms()).toHaveLength(2);
+        });
+      } finally {
+        unregisterOAuthProvider("chatgpt");
+        storage.close();
       }
-      list(provider: string) {
-        if (!this.#owner) throw new TypeError("credentials receiver lost");
-        expect(provider).toBe(PLAN_PROVIDER_ID);
-        return this.rows;
-      }
-      async upsert(provider: string, credential: unknown) {
-        if (!this.#owner) throw new TypeError("credentials receiver lost");
-        expect(provider).toBe(PLAN_PROVIDER_ID);
-        if (this.failUpsert) throw new Error("keychain locked");
-        this.upserts.push({ provider, credential: credential as Record<string, unknown> });
-        return true;
-      }
-      async removeById(provider: string, credentialId: number) {
-        if (!this.#owner) throw new TypeError("credentials receiver lost");
-        expect(provider).toBe(PLAN_PROVIDER_ID);
-        if (this.failRemoveId === credentialId) throw new Error(`remove failed ${credentialId}`);
-        this.removedIds.push(credentialId);
-        return true;
+    } finally {
+      for (const [key, value] of prior) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
       }
     }
-
-    class OAuthMirror {
-      #owner = true;
-      signedOut: Array<{ provider: string; id: number }> = [];
-      failSignOut = false;
-      async signOut(provider: string, credentialId: number) {
-        if (!this.#owner) throw new TypeError("oauth receiver lost");
-        if (this.failSignOut) throw new Error("signOut exploded");
-        this.signedOut.push({ provider, id: credentialId });
-        return true;
-      }
-    }
-
-    const seedAccount = async (clientId: string) => {
-      const now = Date.now();
-      await writeStoreAtomic({
-        version: 1,
-        hostId: "urn:uuid:33333333-3333-4333-8333-333333333333",
-        accounts: [
-          {
-            sub: "user-sub-1",
-            clientId,
-            email: "plan-user@example.com",
-            planUsageEnabled: true,
-            accessToken: "old-access",
-            refreshToken: "old-refresh",
-            idToken: "old-id-token",
-            scope: SIWC_SCOPE,
-            expiresAt: now + 600_000,
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        ],
-        active: { sub: "user-sub-1", clientId },
-      });
-    };
-
-    const makeReconsentContext = (
-      credentials: CredentialsMirror,
-      authState: { lastUrl?: URL },
-      realFetch: typeof fetch,
-      registryCalls: Array<{ providers: string[]; strategy: string }>,
-      refreshError?: Error,
-    ) => ({
-      ui: {
-        notify: (message: string) => {
-          if (!message.includes("https://auth.openai.com/api/accounts/authorize")) return;
-          const authUrl = extractUrlFromNotify(message);
-          authState.lastUrl = authUrl;
-          const callback = new URL(authUrl.searchParams.get("redirect_uri") ?? "");
-          callback.searchParams.set("code", "reconsent-code");
-          callback.searchParams.set("state", authUrl.searchParams.get("state") ?? "");
-          callback.searchParams.set("client_id", authUrl.searchParams.get("client_id") ?? "");
-          void realFetch(callback.toString());
-        },
-      },
-      modelRegistry: {
-        authStorage: { credentials },
-        async refreshDiscoverableProviders(providers: string[], strategy: string) {
-          registryCalls.push({ providers, strategy });
-          if (refreshError) throw refreshError;
-        },
-      },
-    });
-
-    await seedAccount("oaiapp_reconsent_ok");
-    await withOpenAiFetchMock({ tokenScope: SIWC_SCOPE }, async (calls, realFetch, authState) => {
-      const credentials = new CredentialsMirror();
-      const registryCalls: Array<{ providers: string[]; strategy: string }> = [];
-      const reply = await commands[0].definition.handler(
-        "reconsent",
-        makeReconsentContext(credentials, authState, realFetch, registryCalls),
-      );
-      expect(reply).toContain("Reconsent complete");
-      expect(reply).toContain("ChatGPT plan usage is enabled.");
-      expect(reply).not.toContain("Could not sync credential");
-      expect(credentials.upserts.length).toBe(1);
-      expect(credentials.upserts[0].credential.type).toBe("oauth");
-      expect(credentials.upserts[0].credential.access).toBe("handler-access-token");
-      expect(credentials.upserts[0].credential.planUsageEnabled).toBe(true);
-      expect(registryCalls).toEqual([{ providers: [PLAN_PROVIDER_ID], strategy: "online" }]);
-      const authUrl = authState.lastUrl;
-      expect(authUrl?.searchParams.get("prompt")).toBe("consent");
-      expect(authUrl?.searchParams.get("client_id")).toBe("oaiapp_reconsent_ok");
-      expect(authUrl?.searchParams.has("agent_name_hint")).toBe(false);
-      expect(authUrl?.searchParams.get("id_token_hint")).toBe("old-id-token");
-      const discoveryCall = calls.find((call) => call.url.includes("openid-configuration"));
-      expect(discoveryCall?.method).toBe("GET");
-      expect(discoveryCall?.headers.get("accept")).toBe("application/json");
-      expect(discoveryCall?.signal).toBeInstanceOf(AbortSignal);
-      const tokenCall = calls.find((call) => call.url === DEFAULT_TOKEN_ENDPOINT);
-      expect(tokenCall?.method).toBe("POST");
-      expect(tokenCall?.headers.get("content-type")).toBe("application/x-www-form-urlencoded");
-      expect(tokenCall?.signal).toBeInstanceOf(AbortSignal);
-      const form = new URLSearchParams(tokenCall?.body ?? "");
-      expect(form.get("grant_type")).toBe("authorization_code");
-      expect(form.get("client_id")).toBe("oaiapp_reconsent_ok");
-      expect(form.get("code")).toBe("reconsent-code");
-      expect(form.get("redirect_uri")).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/auth\/callback$/);
-      expect(form.get("code_verifier")).toBeTruthy();
-      expect(form.has("client_secret")).toBe(false);
-    });
-
-    await seedAccount("oaiapp_reconsent_upsert_fail");
-    await withOpenAiFetchMock({ tokenScope: SIWC_SCOPE }, async (calls, realFetch, authState) => {
-      void calls;
-      const credentials = new CredentialsMirror();
-      credentials.failUpsert = true;
-      const registryCalls: Array<{ providers: string[]; strategy: string }> = [];
-      const reply = await commands[0].definition.handler(
-        "reconsent",
-        makeReconsentContext(credentials, authState, realFetch, registryCalls),
-      );
-      expect(reply).toContain("Reconsent complete");
-      expect(reply).toContain("Could not sync credential to OMP: keychain locked.");
-      expect(credentials.upserts.length).toBe(0);
-    });
-
-    await seedAccount("oaiapp_reconsent_missing_scope");
-    await withOpenAiFetchMock(
-      { tokenScope: "openid profile email offline_access resource.invoke" },
-      async (calls, realFetch, authState) => {
-        void calls;
-        const credentials = new CredentialsMirror();
-        const registryCalls: Array<{ providers: string[]; strategy: string }> = [];
-        const reply = await commands[0].definition.handler(
-          "reconsent",
-          makeReconsentContext(credentials, authState, realFetch, registryCalls, new Error("refresh exploded")),
-        );
-        expect(reply).toContain("still not enabled");
-        expect(reply).toContain("Model refresh failed: refresh exploded.");
-        expect(credentials.upserts.length).toBe(1);
-        expect(credentials.upserts[0].credential.planUsageEnabled).toBe(false);
-      },
-    );
-
-    const hostId = "urn:uuid:44444444-4444-4444-8444-444444444444";
-    await writeStoreAtomic({
-      version: 1,
-      hostId,
-      accounts: [
-        {
-          sub: "user-sub-1",
-          clientId: "oaiapp_logout",
-          planUsageEnabled: false,
-          expiresAt: 0,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ],
-      active: { sub: "user-sub-1", clientId: "oaiapp_logout" },
-      pendingClient: { clientId: "oaiapp_logout", issuedAt: 1 },
-    });
-    const logoutCredentials = new CredentialsMirror([{ id: 1 }, { id: 2 }]);
-    const logoutRefreshCalls: Array<{ providers: string[]; strategy: string }> = [];
-    const logoutReply = await commands[0].definition.handler("logout", {
-      ui: { notify: () => {} },
-      modelRegistry: {
-        authStorage: { credentials: logoutCredentials },
-        async refreshDiscoverableProviders(providers: string[], strategy: string) {
-          logoutRefreshCalls.push({ providers, strategy });
-        },
-      },
-    });
-    expect(logoutReply).toContain("Logged out of ChatGPT");
-    expect(logoutReply).toContain("no refresh token to revoke");
-    expect(logoutReply).toContain("Removed 2 OMP credential row(s).");
-    expect(logoutCredentials.removedIds).toEqual([1, 2]);
-    expect(logoutRefreshCalls).toEqual([{ providers: [PLAN_PROVIDER_ID], strategy: "online" }]);
-    let afterLogout = await readStore();
-    expect(afterLogout.hostId).toBe(hostId);
-    expect(afterLogout.accounts[0].signedOutAt).toBeGreaterThan(0);
-
-    const failingLogoutCredentials = new CredentialsMirror([{ id: 1 }, { id: 2 }]);
-    failingLogoutCredentials.failRemoveId = 2;
-    const failingLogoutReply = await commands[0].definition.handler("logout", {
-      ui: { notify: () => {} },
-      modelRegistry: {
-        authStorage: { credentials: failingLogoutCredentials },
-        async refreshDiscoverableProviders() {
-          throw new Error("logout refresh exploded");
-        },
-      },
-    });
-    expect(failingLogoutReply).toContain("Removed 1 OMP credential row(s).");
-    expect(failingLogoutReply).toContain("removeById(2): remove failed 2");
-    expect(failingLogoutReply).toContain("Model refresh failed: logout refresh exploded.");
-
-    await writeStoreAtomic({
-      version: 1,
-      hostId,
-      accounts: [
-        {
-          sub: "user-sub-1",
-          clientId: "oaiapp_forget",
-          planUsageEnabled: false,
-          expiresAt: 0,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ],
-      active: { sub: "user-sub-1", clientId: "oaiapp_forget" },
-      pendingClient: { clientId: "oaiapp_forget", issuedAt: 1 },
-    });
-    const forgotReply = await commands[0].definition.handler("logout --forget-client", {
-      ui: { notify: () => {} },
-    });
-    expect(forgotReply).toContain("issued client_id mapping forgotten");
-    const forgotStore = await readStore();
-    expect(forgotStore.hostId).toBe(hostId);
-    expect(forgotStore.accounts.length).toBe(0);
-    expect(forgotStore.pendingClient).toBeUndefined();
-
-    const directRemoveCredentials = new CredentialsMirror([{ id: 3 }]);
-    const directRemoved = await mod.removeStoredOmpCredentials({
-      modelRegistry: { authStorage: { credentials: directRemoveCredentials } },
-    });
-    expect(directRemoved).toEqual({ removed: 1, failures: [] });
-    expect(directRemoveCredentials.removedIds).toEqual([3]);
-
-    const signOutMirror = new OAuthMirror();
-    const fallbackCredentials = {
-      list(provider: string) {
-        expect(provider).toBe(PLAN_PROVIDER_ID);
-        return [{ id: 4 }, { id: 5 }];
-      },
-    };
-    const fallbackRemoved = await mod.removeStoredOmpCredentials({
-      modelRegistry: { authStorage: { credentials: fallbackCredentials, oauth: signOutMirror } },
-    });
-    expect(fallbackRemoved).toEqual({ removed: 2, failures: [] });
-    expect(signOutMirror.signedOut).toEqual([
-      { provider: PLAN_PROVIDER_ID, id: 4 },
-      { provider: PLAN_PROVIDER_ID, id: 5 },
-    ]);
-
-    signOutMirror.failSignOut = true;
-    const fallbackFailed = await mod.removeStoredOmpCredentials({
-      modelRegistry: { authStorage: { credentials: { list: () => [{ id: 6 }] }, oauth: signOutMirror } },
-    });
-    expect(fallbackFailed.removed).toBe(0);
-    expect(fallbackFailed.failures).toEqual(["signOut(6): signOut exploded"]);
   });
 });
 
@@ -3105,6 +3346,8 @@ describe("models and protocol", () => {
 
   test("redactSecrets keeps Bearer secrets redacted before form/JSON key handling", () => {
     const bearerSecret = "very-secret-bearer-value";
+    expect(redactSecrets("id_token_hint=sensitive&token=sensitive")).not.toContain("sensitive");
+    expect(redactSecrets('{"id_token_hint":"sensitive","refresh":"sensitive"}')).not.toContain("sensitive");
     const formWithBearer = redactSecrets(`access_token=Bearer ${bearerSecret}`);
     expect(formWithBearer).not.toContain(bearerSecret);
     expect(formWithBearer).not.toContain("Bearer very");
@@ -3141,7 +3384,7 @@ describe("models and protocol", () => {
     }
   });
 
-  test("authorization URL builder: dynamic vs issued client id, hints, and host id", () => {
+  test("authorization URL builder: dynamic registration vs targeted reconsent and host id", () => {
     const pkce = createPkce();
     expect(hashChallenge(pkce.verifier)).toBe(pkce.challenge);
     const base = {
@@ -3151,29 +3394,32 @@ describe("models and protocol", () => {
       codeChallenge: pkce.challenge,
       hostId: "urn:uuid:11111111-1111-4111-8111-111111111111",
     };
-    const dynamicUrl = new URL(buildAuthorizationUrl(base));
+    const dynamicUrl = new URL(buildAuthorizationUrl({
+      ...base,
+      authorizationEndpoint: `${DEFAULT_AUTHORIZATION_ENDPOINT}?prompt=login&id_token_hint=unsafe&login_hint=unsafe`,
+    }));
     expect(dynamicUrl.searchParams.get("client_id")).toBe(DYNAMIC_CLIENT_ID);
     expect(dynamicUrl.searchParams.get("agent_name_hint")).toBe(AGENT_NAME_HINT);
     expect(dynamicUrl.searchParams.get("resource")).toBe(SIWC_RESOURCE);
     expect(dynamicUrl.searchParams.get("scope")).toBe(SIWC_SCOPE);
     expect(dynamicUrl.searchParams.get("ext_agent_host_id")).toBe(base.hostId);
     expect(dynamicUrl.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(dynamicUrl.searchParams.has("id_token_hint")).toBe(false);
+    expect(dynamicUrl.searchParams.has("login_hint")).toBe(false);
+    expect(dynamicUrl.searchParams.has("prompt")).toBe(false);
 
-    const reauthUrl = new URL(
+    const reconsentUrl = new URL(
       buildAuthorizationUrl({
         ...base,
-        savedClientId: "oaiapp_saved_123",
-        idTokenHint: "id-token-hint-value",
-        loginHint: "person@example.com",
-        promptConsent: true,
+        clientId: "oaiapp_saved_123",
       }),
     );
-    expect(reauthUrl.searchParams.get("client_id")).toBe("oaiapp_saved_123");
-    expect(reauthUrl.searchParams.has("agent_name_hint")).toBe(false);
-    expect(reauthUrl.searchParams.get("id_token_hint")).toBe("id-token-hint-value");
-    expect(reauthUrl.searchParams.get("login_hint")).toBe("person@example.com");
-    expect(reauthUrl.searchParams.get("prompt")).toBe("consent");
-    expect(reauthUrl.searchParams.get("ext_agent_host_id")).toBe(base.hostId);
+    expect(reconsentUrl.searchParams.get("client_id")).toBe("oaiapp_saved_123");
+    expect(reconsentUrl.searchParams.has("agent_name_hint")).toBe(false);
+    expect(reconsentUrl.searchParams.get("prompt")).toBe("consent");
+    expect(reconsentUrl.searchParams.has("id_token_hint")).toBe(false);
+    expect(reconsentUrl.searchParams.has("login_hint")).toBe(false);
+    expect(reconsentUrl.searchParams.get("ext_agent_host_id")).toBe(base.hostId);
 
     // Safe defaults exist for the documented endpoints.
     expect(DEFAULT_AUTHORIZATION_ENDPOINT).toBe("https://auth.openai.com/api/accounts/authorize");

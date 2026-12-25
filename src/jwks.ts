@@ -22,7 +22,12 @@ export interface VerifyIdTokenOptions {
   jwksUri: string;
   issuer: string;
   clientId: string;
-  nonce: string;
+  /** Required during login; omitted on refresh (where no nonce is issued). */
+  nonce?: string;
+  /** Require the verified subject claim to equal this value. */
+  expectedSubject?: string;
+  /** Restrict accepted JWT signing algorithms (e.g. ["RS256"] on refresh). */
+  allowedAlgorithms?: readonly string[];
   fetch?: typeof fetch;
   signal?: AbortSignal;
   clockSkewSec?: number;
@@ -174,8 +179,9 @@ function extractEmail(claims: Record<string, unknown>): string | undefined {
 const MAX_CLOCK_SKEW_SECONDS = 300;
 
 /**
- * Verify an OIDC ID token against OpenAI's JWKS: JWT signature (RSA/EC),
- * issuer, audience === issued client_id, expiry with clock skew, and nonce.
+ * Verify an OIDC ID token against OpenAI's JWKS: JWT signature (RSA/EC or an
+ * explicit algorithm allowlist), issuer, audience === issued client_id,
+ * expiry with clock skew, optional nonce, and optional expected subject.
  */
 export async function verifyIdToken(options: VerifyIdTokenOptions): Promise<IdTokenClaims> {
   const fetchImpl = options.fetch ?? fetch;
@@ -192,6 +198,9 @@ export async function verifyIdToken(options: VerifyIdTokenOptions): Promise<IdTo
   const alg = nonEmptyString(header.alg);
   if (!alg || !Object.hasOwn(JWT_ALGORITHMS, alg)) {
     throw new SiwcAuthError("id_token_alg", `Unsupported ID token signing algorithm${alg ? `: ${alg}` : ""}.`);
+  }
+  if (options.allowedAlgorithms && !options.allowedAlgorithms.includes(alg)) {
+    throw new SiwcAuthError("id_token_alg", `ID token signing algorithm is not allowed: ${alg}.`);
   }
   const kid = nonEmptyString(header.kid);
   if (!/^[A-Za-z0-9_-]+$/.test(signaturePart)) {
@@ -297,12 +306,19 @@ export async function verifyIdToken(options: VerifyIdTokenOptions): Promise<IdTo
     }
   }
   const nonce = payload.nonce;
-  if (typeof nonce !== "string" || !timingSafeEqualStrings(nonce, options.nonce)) {
+  const expectedNonce = options.nonce;
+  if (
+    expectedNonce !== undefined &&
+    (typeof nonce !== "string" || !timingSafeEqualStrings(nonce, expectedNonce))
+  ) {
     throw new SiwcAuthError("id_token_nonce", "ID token nonce mismatch.");
   }
   const sub = nonEmptyString(payload.sub);
   if (!sub) {
     throw new SiwcAuthError("id_token_subject", "ID token is missing a subject claim.");
+  }
+  if (options.expectedSubject !== undefined && sub !== options.expectedSubject) {
+    throw new SiwcAuthError("id_token_subject", "ID token subject mismatch.");
   }
   const email = extractEmail(payload);
   return {

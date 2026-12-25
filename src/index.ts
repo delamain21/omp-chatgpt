@@ -13,21 +13,32 @@ import type {
   AssistantMessage,
   AssistantMessageEvent,
   AssistantMessageEventStream,
-  ProviderHooks,
+  Model,
+  OAuthRefreshReason,
   RawSseEvent,
 } from "@oh-my-pi/pi-ai";
+import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import {
   assertPlanUsageEnabled,
-  formatPlanStatus,
   loginSiwc,
-  logoutSiwc,
   refreshSiwcCredential,
   ReauthorizeRequiredError,
-  signOutCredential,
   type CredentialLike,
   type LoginCallbacks,
 } from "./auth.js";
+import {
+  accountLabel,
+  formatPlanStatus,
+  listAccounts,
+  loginTarget,
+  logout,
+  planEnabled,
+  reconsent,
+  watchLogouts,
+  type LogoutWatcher,
+} from "./accounts.js";
+import { migrateLegacyStore } from "./storage.js";
 import { classifyStreamEvent, redactSecrets, type ClassifiedError } from "./errors.js";
 import {
   clearPlanModelCache,
@@ -37,7 +48,6 @@ import {
   PLAN_BASE_URL,
   PLAN_PROVIDER_ID,
   recordModelDiscoveryFallback,
-  type PlanModelConfig,
 } from "./models.js";
 import { createPlanFetch, sanitizeResponsesPayload } from "./transport.js";
 
@@ -186,24 +196,6 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
   };
 }
 
-function isAbortSignalLike(value: unknown): value is AbortSignal {
-  if (typeof AbortSignal !== "undefined" && value instanceof AbortSignal) return true;
-  if (typeof value !== "object" || value === null) return false;
-  const rec = value as { aborted?: unknown; addEventListener?: unknown };
-  return typeof rec.aborted === "boolean" && typeof rec.addEventListener === "function";
-}
-
-function isLoginCallbacks(value: unknown): value is LoginCallbacks {
-  if (typeof value !== "object" || value === null || isAbortSignalLike(value)) return false;
-  const rec = value as Record<string, unknown>;
-  return (
-    typeof rec.onAuth === "function" ||
-    typeof rec.onProgress === "function" ||
-    typeof rec.onPrompt === "function" ||
-    isAbortSignalLike(rec.signal)
-  );
-}
-
 export function createProviderConfig() {
   return {
     name: "ChatGPT",
@@ -215,32 +207,15 @@ export function createProviderConfig() {
     models: curatedFallbackModels(),
     oauth: {
       name: "ChatGPT",
-      // Support login(callbacks, signal) and login(provider, callbacks, signal).
-      login: async (providerOrCallbacks?: unknown, maybeCallbacks?: unknown, maybeSignal?: unknown) => {
-        let callbacks: LoginCallbacks = {};
-        let signal: AbortSignal | undefined;
-        if (isLoginCallbacks(providerOrCallbacks)) {
-          callbacks = providerOrCallbacks;
-          if (isAbortSignalLike(maybeCallbacks)) signal = maybeCallbacks;
-          else if (isAbortSignalLike(maybeSignal)) signal = maybeSignal;
-        } else if (isLoginCallbacks(maybeCallbacks)) {
-          callbacks = maybeCallbacks;
-          if (isAbortSignalLike(maybeSignal)) signal = maybeSignal;
-        } else if (isAbortSignalLike(maybeCallbacks)) {
-          signal = maybeCallbacks;
-          if (isAbortSignalLike(maybeSignal)) signal = maybeSignal;
-        } else if (isAbortSignalLike(providerOrCallbacks)) {
-          signal = providerOrCallbacks;
-        } else if (isAbortSignalLike(maybeSignal)) {
-          signal = maybeSignal;
-        }
-        if (!signal && isAbortSignalLike(callbacks.signal)) {
-          signal = callbacks.signal;
-        }
-        return loginSiwc({ callbacks, ...(signal ? { signal } : {}) });
-      },
-      refreshToken: async (credentials: CredentialLike, signal?: AbortSignal) =>
+      login: (callbacks: LoginCallbacks) =>
+        loginSiwc({ callbacks, signal: callbacks.signal, target: loginTarget(callbacks) }),
+      refreshToken: (credentials: CredentialLike, signal?: AbortSignal, _reason?: OAuthRefreshReason) =>
         refreshSiwcCredential(credentials, { signal }),
+      // OMP supplies the whole catalog but only the first account. Never project
+      // that account's scope or token onto models shared by its siblings.
+      modifyModels: (models: Model[]) => models.map(model => model.provider === PROVIDER_ID
+        ? { ...model, baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false } }
+        : model),
       getApiKey: (credentials: CredentialLike): string => {
         assertPlanUsageEnabled(credentials);
         if (typeof credentials.access !== "string" || credentials.access.length === 0) {
@@ -251,9 +226,6 @@ export function createProviderConfig() {
           });
         }
         return credentials.access;
-      },
-      signOut: async (credentials: CredentialLike, options?: { signal?: AbortSignal }) => {
-        await signOutCredential(credentials, { signal: options?.signal });
       },
     },
     fetchDynamicModels: async (apiKey: string | undefined, context?: { signal?: AbortSignal }) => {
@@ -268,36 +240,11 @@ export function createProviderConfig() {
   };
 }
 
-interface CommandUi {
-  notify?: (message: string, type?: "info" | "warning" | "error") => void;
-}
-
-interface CredentialRow {
-  id?: number;
-  credential?: Record<string, unknown>;
-}
-
-interface CredentialsApi {
-  list?: (provider: string) => CredentialRow[];
-  upsert?: (provider: string, credential: unknown) => Promise<unknown>;
-  removeById?: (provider: string, credentialId: number) => Promise<boolean>;
-}
-
-interface CommandContext {
-  hasUI?: boolean;
-  ui?: CommandUi;
-  modelRegistry?: {
-    authStorage?: {
-      credentials?: CredentialsApi;
-      oauth?: {
-        signOut?: (provider: string, credentialId: number) => Promise<unknown>;
-      };
-    };
-    refreshDiscoverableProviders?: (
-      providers: string[],
-      strategy: "online" | "offline" | "online-if-uncached",
-    ) => Promise<void>;
-  };
+interface DiscoveryRegistry {
+  refreshDiscoverableProviders?: (
+    providers: string[],
+    strategy: "online" | "offline" | "online-if-uncached",
+  ) => Promise<void>;
 }
 
 function errorMessage(error: unknown): string {
@@ -310,14 +257,13 @@ function conciseError(error: unknown, maxLength = 180): string {
 }
 
 const COMMAND_VERBS = [
-  { value: "status", label: "status", description: "Show sign-in, client_id, scope, and token expiry" },
-  { value: "reconsent", label: "reconsent", description: "Re-run ChatGPT sign-in with prompt=consent" },
-  { value: "logout", label: "logout", description: "Revoke the refresh token and clear local tokens" },
-  { value: "logout --forget-client", label: "logout --forget-client", description: "Logout and forget the issued client_id mapping" },
+  { value: "status", label: "status", description: "List linked accounts, plan scope and expiry" },
+  { value: "reconsent", label: "reconsent", description: "Reauthorize a linked account" },
+  { value: "logout", label: "logout", description: "Remove one linked account and revoke its grant" },
   { value: "models", label: "models", description: "Refresh the ChatGPT model cache" },
 ];
 
-async function refreshDiscoverableModels(registry: CommandContext["modelRegistry"]): Promise<boolean> {
+async function refreshDiscoverableModels(registry?: DiscoveryRegistry): Promise<boolean> {
   if (!registry || typeof registry.refreshDiscoverableProviders !== "function") return false;
   // Call through the registry so OMP's class method keeps its `this` receiver.
   await registry.refreshDiscoverableProviders([PROVIDER_ID], "online");
@@ -344,70 +290,37 @@ function formatModelDiscovery(includeModelIds = false): string {
   return `${summary}\nModel IDs: ${ids.length > 0 ? ids.join(", ") : "(none)"}`;
 }
 
-export async function removeStoredOmpCredentials(
-  ctx: CommandContext,
-): Promise<{ removed: number; failures: string[] }> {
-  const storage = ctx.modelRegistry?.authStorage;
-  let rows: CredentialRow[] = [];
-  const failures: string[] = [];
-  try {
-    rows = storage?.credentials?.list?.(PROVIDER_ID) ?? [];
-  } catch (error) {
-    failures.push(`list: ${conciseError(error)}`);
-  }
-  let removed = 0;
-  if (storage?.credentials?.removeById) {
-    for (const row of rows) {
-      if (typeof row.id !== "number") continue;
-      try {
-        if (await storage.credentials.removeById(PROVIDER_ID, row.id)) removed += 1;
-      } catch (error) {
-        failures.push(`removeById(${row.id}): ${conciseError(error)}`);
-      }
-    }
-  } else if (storage?.oauth?.signOut) {
-    for (const row of rows) {
-      if (typeof row.id !== "number") continue;
-      try {
-        await storage.oauth.signOut(PROVIDER_ID, row.id);
-        removed += 1;
-      } catch (error) {
-        failures.push(`signOut(${row.id}): ${conciseError(error)}`);
-      }
-    }
-  }
-  return { removed, failures };
-}
-
 export default function chatGptPlanExtension(pi: ExtensionAPI): void {
   pi.registerProvider(PROVIDER_ID, createProviderConfig());
 
-  pi.registerCommand("chatgpt", {
-    description: "ChatGPT: status | reconsent | logout [--forget-client] | models",
+  let watcher: LogoutWatcher | undefined;
+  pi.on?.("session_start", async (_event, ctx) => {
+    const storage = ctx.modelRegistry?.authStorage;
+    if (!storage?.credentials) return;
+    await watcher?.stop();
+    watcher = watchLogouts(storage, message => ctx.ui?.notify?.(message, "warning"));
+    try {
+      await migrateLegacyStore(storage.credentials);
+    } catch (error) {
+      ctx.ui?.notify?.(`ChatGPT migration failed; legacy file retained. ${conciseError(error)}`, "error");
+    }
+  });
+  pi.on?.("session_shutdown", async () => {
+    await watcher?.stop();
+    watcher = undefined;
+  });
+
+  pi.registerCommand?.("chatgpt", {
+    description: "ChatGPT: status | reconsent | logout | models",
     getArgumentCompletions: (prefix: string) => {
       const raw = prefix.trimStart().toLowerCase();
       if (raw === "") return COMMAND_VERBS;
       const matches = COMMAND_VERBS.filter((verb) => verb.value.startsWith(raw) || verb.label.startsWith(raw));
       return matches.length > 0 ? matches : null;
     },
-    handler: async (args: string, ctx: CommandContext) => {
-      const reply = (text: string) => {
-        ctx.ui?.notify?.(text);
-        return text;
-      };
-      const raw = (args ?? "").trim();
-      const tokens = raw.length > 0 ? raw.split(/\s+/) : [];
-      const verb = (tokens[0] ?? "status").toLowerCase();
-      const rest = tokens.slice(1);
-
-      if (verb === "status") {
-        try {
-          return reply(`${await formatPlanStatus()}\n${formatModelDiscovery()}`);
-        } catch (error) {
-          return reply(`Unable to read ChatGPT status: ${errorMessage(error)}`);
-        }
-      }
-
+    handler: async (args, ctx) => {
+      const reply = (text: string) => { ctx.ui?.notify?.(text); };
+      const verb = args.trim().toLowerCase() || "status";
       if (verb === "models") {
         clearPlanModelCache();
         try {
@@ -425,89 +338,46 @@ export default function chatGptPlanExtension(pi: ExtensionAPI): void {
         }
       }
 
-      if (verb === "reconsent") {
-        const callbacks: LoginCallbacks = {
-          onAuth: ({ url, instructions }) => {
-            ctx.ui?.notify?.(`Open this URL in your browser to re-consent ChatGPT plan usage:\n${url}${instructions ? `\n${instructions}` : ""}`);
-          },
-          onProgress: (message) => ctx.ui?.notify?.(message),
-        };
-        try {
-          const credential = await loginSiwc({ mode: "reconsent", callbacks });
-          let synced = false;
-          let syncError: string | undefined;
-          const credentials = ctx.modelRegistry?.authStorage?.credentials;
-          if (credentials?.upsert) {
-            try {
-              // Call through the store so OMP's class method keeps its `this` receiver.
-              await credentials.upsert(PROVIDER_ID, { type: "oauth", ...credential, authorizedAt: Date.now() });
-              synced = true;
-            } catch (error) {
-              synced = false;
-              syncError = conciseError(error);
-            }
-          }
-          clearPlanModelCache();
-          let refreshError: string | undefined;
-          try {
-            await refreshDiscoverableModels(ctx.modelRegistry);
-          } catch (error) {
-            refreshError = conciseError(error);
-          }
-          const scopeNote = credential.planUsageEnabled
-            ? "ChatGPT plan usage is enabled."
+      if (!["status", "reconsent", "logout"].includes(verb)) {
+        return reply("Usage: /chatgpt status | /chatgpt reconsent | /chatgpt logout | /chatgpt models");
+      }
+      const storage = ctx.modelRegistry?.authStorage;
+      if (!storage?.credentials) return reply("OMP credential storage is unavailable.");
+      try {
+        const accounts = listAccounts(storage);
+        if (verb === "status") return reply(`${formatPlanStatus(accounts)}\n${formatModelDiscovery()}`);
+        if (!accounts.length) return reply("ChatGPT: not signed in — run /login chatgpt");
+        let account = accounts[0];
+        if (accounts.length > 1) {
+          if (!ctx.ui?.select || ctx.hasUI === false) return reply("Select an account in an interactive OMP session.");
+          const labels = accounts.map(accountLabel);
+          const choice = await ctx.ui.select(`ChatGPT ${verb}: choose an account`, labels);
+          const index = choice ? labels.indexOf(choice) : -1;
+          if (index < 0) return reply("Cancelled.");
+          account = accounts[index];
+        }
+
+        let message: string;
+        if (verb === "reconsent") {
+          if (!ctx.ui?.notify || ctx.hasUI === false) return reply("Reconsent requires an interactive OMP session.");
+          await reconsent(storage, account, reply);
+          const saved = listAccounts(storage).find(row => row.credential.accountId === account.credential.accountId);
+          message = saved && planEnabled(saved.credential)
+            ? "Reconsent complete. ChatGPT plan usage is enabled."
             : "ChatGPT plan usage is still not enabled (chatgpt.tokens.use.direct was not granted).";
-          const syncNote = synced
-            ? ""
-            : ` Could not sync credential to OMP${syncError ? `: ${syncError}` : ""}. Run /login chatgpt if the credential does not update in OMP.`;
-          const refreshNote = refreshError ? ` Model refresh failed: ${refreshError}.` : "";
-          return reply(`Reconsent complete for ${credential.email ?? credential.sub}. ${scopeNote}${syncNote}${refreshNote}`);
-        } catch (error) {
-          return reply(`Reconsent failed: ${conciseError(error)}`);
+        } else {
+          message = await logout(storage, account, watcher);
         }
-      }
-
-      if (verb === "logout") {
-        const forgetClient = rest.some((token) => {
-          const normalized = token.toLowerCase();
-          return normalized === "--forget-client" || normalized === "forget-client";
-        });
+        clearPlanModelCache();
         try {
-          const result = await logoutSiwc({ forgetClient });
-          const cleanup = await removeStoredOmpCredentials(ctx);
-          clearPlanModelCache();
-          let refreshError: string | undefined;
-          try {
-            await refreshDiscoverableModels(ctx.modelRegistry);
-          } catch (error) {
-            refreshError = conciseError(error);
-          }
-          const ok = result.revoked.filter((entry) => entry.ok).length;
-          const failed = result.revoked.filter((entry) => !entry.ok).length;
-          const revocationNote =
-            result.revoked.length === 0
-              ? "no refresh token to revoke"
-              : `revocation ${ok} ok${failed > 0 ? `, ${failed} failed` : ""}`;
-          const clientNote = forgetClient
-            ? "issued client_id mapping forgotten"
-            : "issued client_id mapping preserved";
-          const removedNote = cleanup.removed > 0 ? ` Removed ${cleanup.removed} OMP credential row(s).` : "";
-          const cleanupNote =
-            cleanup.failures.length > 0
-              ? ` OMP credential cleanup failed: ${cleanup.failures.join("; ")}.`
-              : "";
-          const refreshNote = refreshError ? ` Model refresh failed: ${refreshError}.` : "";
-          return reply(
-            `Logged out of ChatGPT (${revocationNote}; ${clientNote}; host ID preserved).${removedNote}${cleanupNote}${refreshNote}`,
-          );
+          await refreshDiscoverableModels(ctx.modelRegistry);
         } catch (error) {
-          return reply(`Logout failed: ${conciseError(error)}`);
+          message += ` Model refresh failed: ${conciseError(error)}.`;
         }
+        reply(message);
+      } catch (error) {
+        reply(`ChatGPT ${verb} failed: ${conciseError(error)}`);
       }
-
-      return reply(
-        "Usage: /chatgpt status | /chatgpt reconsent | /chatgpt logout [--forget-client] | /chatgpt models",
-      );
     },
   });
 }

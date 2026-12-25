@@ -4,6 +4,7 @@
  * which prevents OMP from capping `contextWindow` when extendedContext is off.
  */
 
+import type { StandardEffort } from "@oh-my-pi/pi-ai";
 import { redactSecrets } from "./errors.js";
 
 export const PLAN_PROVIDER_ID = "chatgpt";
@@ -36,7 +37,7 @@ export interface PlanModelConfig {
   api: "openai-responses";
   baseUrl: string;
   reasoning: boolean;
-  thinking?: { mode: "effort"; efforts: string[] };
+  thinking?: { mode: "effort"; efforts: StandardEffort[] };
   input: PlanInputModality[];
   cost: PlanModelCost;
   contextWindow: number;
@@ -52,11 +53,12 @@ interface CuratedModel {
   contextWindow: number;
   maxContextWindow?: number;
   maxTokens: number;
-  efforts: string[];
+  efforts: StandardEffort[];
   input: PlanInputModality[];
 }
 
-const CURATED_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+// OMP declares these wire strings as a const enum, unavailable at runtime in extensions.
+const CURATED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as StandardEffort[];
 
 const CURATED_MODELS: readonly CuratedModel[] = [
   {
@@ -152,7 +154,7 @@ const REASONING_ID_PREFIX = /^(?:gpt-(?:[5-9]|\d{2,})(?:[._-]|$)|o[1-9](?:-|$)|c
 // OMP's `thinking.efforts` schema accepts minimal/low/medium/high/xhigh/max/persistent,
 // but `persistent` is rejected by OMP's openai-responses request path; `ultra` is not
 // an OMP effort at all. Keep only the intersection that works cleanly at runtime.
-const EFFORT_RANK: Record<string, number> = {
+const EFFORT_RANK: Record<StandardEffort, number> = {
   minimal: 0,
   low: 1,
   medium: 2,
@@ -191,18 +193,18 @@ function positiveNumber(rec: Record<string, unknown>, keys: string[]): number | 
   return undefined;
 }
 
-function parseReasoningLevels(entry: Record<string, unknown> | undefined): { present: boolean; efforts: string[] } {
+function parseReasoningLevels(entry: Record<string, unknown> | undefined): { present: boolean; efforts: StandardEffort[] } {
   const levels = entry?.supported_reasoning_levels;
   if (levels === undefined || levels === null || !Array.isArray(levels)) {
     return { present: false, efforts: [] };
   }
-  const seen = new Set<string>();
+  const seen = new Set<StandardEffort>();
   for (const level of levels) {
     const record = asRecord(level);
     const raw = record ? record.effort : level;
     if (typeof raw !== "string") continue;
     const effort = raw.trim().toLowerCase();
-    if (Object.hasOwn(EFFORT_RANK, effort)) seen.add(effort);
+    if (Object.hasOwn(EFFORT_RANK, effort)) seen.add(effort as StandardEffort);
   }
   return { present: true, efforts: [...seen].sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b]) };
 }
@@ -225,8 +227,8 @@ function modelFromId(id: string, entry?: Record<string, unknown>): PlanModelConf
     curated?.efforts ??
     (baseReasoning
       ? /(^|-)o[1-9](-|$)/.test(id)
-        ? ["minimal", "low", "medium", "high", "xhigh"]
-        : ["low", "medium", "high", "xhigh"]
+        ? ["minimal", "low", "medium", "high", "xhigh"] as StandardEffort[]
+        : ["low", "medium", "high", "xhigh"] as StandardEffort[]
       : undefined);
   const efforts = levels.present ? (levels.efforts.length > 0 ? levels.efforts : undefined) : defaultEfforts;
   const entryContextWindow = entry

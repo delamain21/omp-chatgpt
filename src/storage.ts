@@ -1,13 +1,19 @@
 /**
- * Credential and host identity storage for omp-chatgpt.
+ * Metadata and migration storage for omp-chatgpt.
  *
  * State lives in the OMP agent directory resolved dynamically on every call
  * (PI_CODING_AGENT_DIR or ~/.omp/agent), never in a hardcoded user path:
  *
- *   chatgpt-auth.json   atomic, mode 0600 credential + host-ID store
+ *   chatgpt-auth.json   atomic, mode 0600 metadata sidecar (version 2)
  *   chatgpt-auth.json.lock   cross-process mutation lock
  *
- * Only Node/Bun built-ins are used.
+ * Version 2 is intentionally tiny and strictly allowlisted: OMP owns all
+ * credential/account rows, while this sidecar keeps only the stable host ID and
+ * the last issued client registration (diagnostic metadata, never reused).
+ *
+ * Legacy version 1 files carried the account rows themselves. They are migrated
+ * into OMP's credential store by {@link migrateLegacyStore}; until that succeeds
+ * the legacy file is never overwritten.
  */
 
 import { promises as fsp, type Stats } from "node:fs";
@@ -15,19 +21,38 @@ import type { FileHandle } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import type { CredentialsApi, OAuthCredential } from "@oh-my-pi/pi-ai";
+import type { PlanCredential } from "./auth.js";
+import { asRecord, isSafeClientId, nonEmptyString } from "./auth-common.js";
+import { PLAN_PROVIDER_ID } from "./models.js";
+import { DYNAMIC_CLIENT_ID } from "./protocol.js";
 
 export const AUTH_FILE_NAME = "chatgpt-auth.json";
 export const LOCK_SUFFIX = ".lock";
 
-export interface StoredEndpoints {
-  issuer: string;
-  authorizationEndpoint: string;
-  tokenEndpoint: string;
-  revocationEndpoint: string;
-  jwksUri: string;
+// OMP replaces refresh tokens with this marker in auth-broker client snapshots.
+export const REMOTE_REFRESH_SENTINEL = "__remote__";
+
+export interface PendingClient {
+  clientId: string;
+  issuedAt: number;
 }
 
-export interface StoredAccount {
+export interface AuthStore {
+  version: 2;
+  hostId: string;
+  pendingClient?: PendingClient;
+}
+
+/**
+ * Structural subset of OMP's `AuthStorage.credentials` used by migration:
+ * synchronous `list(provider)`, async `listDisabled(provider)`, `reload()`,
+ * and `upsert(provider, { type: "oauth", ... })`.
+ */
+export type MigrationCredentials = Pick<CredentialsApi, "list" | "listDisabled" | "reload" | "upsert">;
+
+/** Legacy v1 account shape, read only to migrate it into OMP. */
+interface LegacyStoredAccount {
   sub: string;
   clientId: string;
   email?: string;
@@ -35,32 +60,10 @@ export interface StoredAccount {
   scope?: string;
   accessToken?: string;
   refreshToken?: string;
-  idToken?: string;
   expiresAt: number;
-  tokenType?: string;
   needsReauth?: boolean;
   signedOutAt?: number;
-  createdAt: number;
   updatedAt: number;
-}
-
-export interface PendingClient {
-  clientId: string;
-  issuedAt: number;
-}
-
-export interface ActiveAccountRef {
-  sub: string;
-  clientId: string;
-}
-
-export interface AuthStore {
-  version: 1;
-  hostId: string;
-  accounts: StoredAccount[];
-  pendingClient?: PendingClient;
-  active?: ActiveAccountRef;
-  endpoints?: StoredEndpoints;
 }
 
 export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -77,7 +80,7 @@ export function authLockPath(): string {
 }
 
 export function emptyStore(): AuthStore {
-  return { version: 1, hostId: "", accounts: [] };
+  return { version: 2, hostId: "" };
 }
 
 export function accountIdOf(sub: string, clientId: string): string {
@@ -88,14 +91,24 @@ export function isUrnUuid(value: unknown): value is string {
   return typeof value === "string" && /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+/**
+ * Resolve the immutable `{ sub, clientId }` registration from explicit fields
+ * or, for older cached rows that only carry the composite `${sub}:${clientId}`
+ * account ID, from the last colon in that ID.
+ */
+export function registrationOf(credential: {
+  sub?: string;
+  clientId?: string;
+  accountId?: string;
+}): { sub: string; clientId: string } | undefined {
+  const accountId = nonEmptyString(credential.accountId);
+  const separator = accountId?.lastIndexOf(":") ?? -1;
+  const composite = accountId && separator > 0;
+  const sub = nonEmptyString(credential.sub) ?? (composite ? accountId.slice(0, separator) : undefined);
+  const clientId = nonEmptyString(credential.clientId) ?? (composite ? accountId.slice(separator + 1) : undefined);
+  if (!sub || !isSafeClientId(clientId) || clientId === DYNAMIC_CLIENT_ID) return undefined;
+  if (composite && accountId !== accountIdOf(sub, clientId)) return undefined;
+  return { sub, clientId };
 }
 
 function num(value: unknown): number | undefined {
@@ -132,112 +145,119 @@ async function retryFsOperation<T>(operation: () => Promise<T>): Promise<T> {
   throw lastError;
 }
 
-function normalizeAccount(raw: unknown): StoredAccount | undefined {
+function normalizeLegacyAccount(raw: unknown): LegacyStoredAccount | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
-  const sub = str(rec.sub);
-  const clientId = str(rec.clientId);
+  const sub = nonEmptyString(rec.sub);
+  const clientId = nonEmptyString(rec.clientId);
   if (!sub || !clientId) return undefined;
-  const account: StoredAccount = {
+  const account: LegacyStoredAccount = {
     sub,
     clientId,
     planUsageEnabled: rec.planUsageEnabled === true,
     expiresAt: num(rec.expiresAt) ?? 0,
-    createdAt: num(rec.createdAt) ?? 0,
     updatedAt: num(rec.updatedAt) ?? 0,
   };
   if (typeof rec.email === "string" && rec.email.length > 0) account.email = rec.email;
   if (typeof rec.scope === "string") account.scope = rec.scope;
   if (typeof rec.accessToken === "string" && rec.accessToken.length > 0) account.accessToken = rec.accessToken;
   if (typeof rec.refreshToken === "string" && rec.refreshToken.length > 0) account.refreshToken = rec.refreshToken;
-  if (typeof rec.idToken === "string" && rec.idToken.length > 0) account.idToken = rec.idToken;
-  if (typeof rec.tokenType === "string" && rec.tokenType.length > 0) account.tokenType = rec.tokenType;
   if (rec.needsReauth === true) account.needsReauth = true;
   const signedOutAt = num(rec.signedOutAt);
   if (signedOutAt !== undefined) account.signedOutAt = signedOutAt;
   return account;
 }
 
-function validPersistedEndpoint(raw: unknown): string | undefined {
-  const value = str(raw)?.trim();
-  if (!value) return undefined;
-  try {
-    const url = new URL(value);
-    const loopbackHttp =
-      url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
-    if (url.protocol !== "https:" && !loopbackHttp) return undefined;
-    if (url.username || url.password) return undefined;
-    return value;
-  } catch {
-    return undefined;
-  }
-}
-
-function normalizeEndpoints(raw: unknown): StoredEndpoints | undefined {
-  const rec = asRecord(raw);
-  if (!rec) return undefined;
-  const issuer = validPersistedEndpoint(rec.issuer);
-  const authorizationEndpoint = validPersistedEndpoint(rec.authorizationEndpoint);
-  const tokenEndpoint = validPersistedEndpoint(rec.tokenEndpoint);
-  const revocationEndpoint = validPersistedEndpoint(rec.revocationEndpoint);
-  const jwksUri = validPersistedEndpoint(rec.jwksUri);
-  if (!issuer || !authorizationEndpoint || !tokenEndpoint || !revocationEndpoint || !jwksUri) return undefined;
-  return { issuer, authorizationEndpoint, tokenEndpoint, revocationEndpoint, jwksUri };
-}
-
+/**
+ * Strict allowlist for version 2 metadata: only version, a valid host ID, and
+ * a valid pending client survive. Legacy account rows/endpoints/active fields
+ * and any unknown properties are dropped.
+ */
 function normalizeStore(raw: unknown): AuthStore {
   const rec = asRecord(raw);
   if (!rec) return emptyStore();
   const store: AuthStore = {
-    version: 1,
+    version: 2,
     hostId: isUrnUuid(rec.hostId) ? rec.hostId : "",
-    accounts: [],
   };
-  if (Array.isArray(rec.accounts)) {
-    for (const item of rec.accounts) {
-      const account = normalizeAccount(item);
-      if (account) store.accounts.push(account);
+  const pending = asRecord(rec.pendingClient);
+  if (pending) {
+    const clientId = nonEmptyString(pending.clientId);
+    if (isSafeClientId(clientId) && clientId !== DYNAMIC_CLIENT_ID) {
+      store.pendingClient = { clientId, issuedAt: num(pending.issuedAt) ?? 0 };
     }
   }
-  const pending = asRecord(rec.pendingClient);
-  if (pending && str(pending.clientId)) {
-    store.pendingClient = { clientId: pending.clientId as string, issuedAt: num(pending.issuedAt) ?? 0 };
-  }
-  const active = asRecord(rec.active);
-  if (active && str(active.sub) && str(active.clientId)) {
-    store.active = { sub: active.sub as string, clientId: active.clientId as string };
-  }
-  const endpoints = normalizeEndpoints(rec.endpoints);
-  if (endpoints) store.endpoints = endpoints;
   return store;
 }
 
-/** Read the store. Missing file returns an empty store; corrupt JSON throws. */
-export async function readStore(): Promise<AuthStore> {
-  let text: string;
-  try {
-    text = await retryFsOperation(() => fsp.readFile(authFilePath(), "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyStore();
-    throw error;
-  }
-  if (text.trim() === "") return emptyStore();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`ChatGPT credential store is corrupt (${authFilePath()}): ${(error as Error).message}`);
-  }
-  return normalizeStore(parsed);
+interface RawAuthFile {
+  /** Version 2 projection of whatever metadata is on disk. */
+  store: AuthStore;
+  /** Valid legacy v1 account rows; empty for v2/missing files. */
+  legacyAccounts: LegacyStoredAccount[];
+  legacy: boolean;
 }
 
-/** Atomically write the store with mode 0600 (temp file + fsync + rename). */
-export async function writeStoreAtomic(store: AuthStore): Promise<void> {
+async function readRawAuthFile(): Promise<RawAuthFile> {
+  const file = authFilePath();
+  let text: string;
+  try {
+    text = await retryFsOperation(() => fsp.readFile(file, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    text = "";
+  }
+  if (!text.trim()) return { store: emptyStore(), legacyAccounts: [], legacy: false };
+  let rec: Record<string, unknown> | undefined;
+  try {
+    rec = asRecord(JSON.parse(text));
+  } catch {
+    // JSON parser diagnostics can include raw credential bytes.
+    throw new Error(`Invalid JSON in ${AUTH_FILE_NAME}.`);
+  }
+  if (!rec || (rec.version !== 1 && rec.version !== 2)) {
+    throw new Error(`Unsupported ${AUTH_FILE_NAME} format.`);
+  }
+  const legacyAccounts: LegacyStoredAccount[] = [];
+  if (rec.version === 1) {
+    if (!Array.isArray(rec.accounts)) throw new Error(`Missing account list in ${AUTH_FILE_NAME}.`);
+    for (const item of rec.accounts) {
+      const account = normalizeLegacyAccount(item);
+      if (!account || !registrationOf(account)) throw new Error(`Invalid registration in ${AUTH_FILE_NAME}.`);
+      legacyAccounts.push(account);
+    }
+  }
+  return { store: normalizeStore(rec), legacyAccounts, legacy: rec.version === 1 };
+}
+
+/** Read the v2 metadata store. Missing file returns an empty store; corrupt JSON throws. */
+export async function readStore(): Promise<AuthStore> {
+  return (await readRawAuthFile()).store;
+}
+
+export class LegacyStoreMigrationRequiredError extends Error {
+  readonly code = "LEGACY_STORE_MIGRATION_REQUIRED";
+
+  constructor() {
+    super(
+      "Legacy ChatGPT accounts are still stored in chatgpt-auth.json and have not been migrated into OMP. " +
+        "Start interactive OMP once to migrate them before updating the ChatGPT credential store.",
+    );
+    this.name = "LegacyStoreMigrationRequiredError";
+  }
+}
+
+async function writeStoreAtomicInternal(store: AuthStore, allowLegacyOverwrite: boolean): Promise<void> {
+  if (!allowLegacyOverwrite) {
+    const current = await readRawAuthFile();
+    if (current.legacyAccounts.length) throw new LegacyStoreMigrationRequiredError();
+  }
+  const normalized = normalizeStore(store);
   const file = authFilePath();
   const dir = path.dirname(file);
   await fsp.mkdir(dir, { recursive: true });
   const temp = path.join(dir, `.${AUTH_FILE_NAME}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-  const payload = `${JSON.stringify(store, null, 2)}\n`;
+  const payload = `${JSON.stringify(normalized, null, 2)}\n`;
   let handle: FileHandle | undefined;
   try {
     handle = await fsp.open(temp, "wx", 0o600);
@@ -271,6 +291,15 @@ export async function writeStoreAtomic(store: AuthStore): Promise<void> {
     }
     throw error;
   }
+}
+
+/**
+ * Atomically write the v2 metadata store with mode 0600 (temp file + fsync +
+ * rename). Throws {@link LegacyStoreMigrationRequiredError} instead of
+ * overwriting a v1 file that still contains unmigrated accounts.
+ */
+export async function writeStoreAtomic(store: AuthStore): Promise<void> {
+  await writeStoreAtomicInternal(store, false);
 }
 
 function processAlive(pid: number): boolean {
@@ -407,7 +436,7 @@ export async function withAuthLock<T>(fn: () => Promise<T>, options: LockOptions
       if (code !== "EEXIST") throw error;
       if (Date.now() >= deadline) {
         throw new Error(
-          `Timed out waiting for the ChatGPT credential lock (${lockPath}). Another OMP process may be refreshing the token; try again.`,
+          `Timed out waiting for the ChatGPT credential lock (${lockPath}). Another OMP process may be migrating accounts; try again.`,
         );
       }
       if (await tryReclaimStaleLock(lockPath, staleMs)) continue;
@@ -428,38 +457,92 @@ export async function withAuthLock<T>(fn: () => Promise<T>, options: LockOptions
   }
 }
 
-export function findAccount(store: AuthStore, sub: string, clientId: string): StoredAccount | undefined {
-  return store.accounts.find((account) => account.sub === sub && account.clientId === clientId);
-}
-
-export function upsertAccount(store: AuthStore, account: StoredAccount): void {
-  const index = store.accounts.findIndex(
-    (existing) => existing.sub === account.sub && existing.clientId === account.clientId,
-  );
-  if (index >= 0) store.accounts[index] = account;
-  else store.accounts.push(account);
-}
-
-export function getActiveAccount(store: AuthStore): StoredAccount | undefined {
-  if (store.active) {
-    const active = findAccount(store, store.active.sub, store.active.clientId);
-    if (active) return active;
-  }
-  if (store.accounts.length === 0) return undefined;
-  return [...store.accounts].sort((a, b) => b.updatedAt - a.updatedAt)[0];
-}
-
 /**
  * Generate once per machine and persist as urn:uuid:<uuidv4>. Reused on every
- * authorization request and preserved across logout.
+ * authorization request and preserved across logout and migration.
  */
 export async function getOrCreateHostId(): Promise<string> {
   return withAuthLock(async () => {
-    const store = await readStore();
+    const { store, legacyAccounts } = await readRawAuthFile();
+    if (legacyAccounts.length) throw new LegacyStoreMigrationRequiredError();
     if (isUrnUuid(store.hostId)) return store.hostId;
     const hostId = `urn:uuid:${randomUUID()}`;
     store.hostId = hostId;
     await writeStoreAtomic(store);
     return hostId;
+  });
+}
+
+/**
+ * Diagnostically remember the last client registration issued by the server.
+ * Unlike version 1's pendingClient, this is never reused for authorization.
+ */
+export async function persistPendingClient(clientId: string): Promise<void> {
+  const value = nonEmptyString(clientId);
+  if (!value) return;
+  await withAuthLock(async () => {
+    const store = await readStore();
+    store.pendingClient = { clientId: value, issuedAt: Date.now() };
+    await writeStoreAtomic(store);
+  });
+}
+
+function dedupeLegacyAccounts(accounts: LegacyStoredAccount[]): LegacyStoredAccount[] {
+  const byAccountId = new Map<string, LegacyStoredAccount>();
+  for (const account of accounts) {
+    const id = accountIdOf(account.sub, account.clientId);
+    const existing = byAccountId.get(id);
+    if (!existing || account.updatedAt >= existing.updatedAt) byAccountId.set(id, account);
+  }
+  return [...byAccountId.values()];
+}
+
+/** Import only absent registrations. Never merge v1 token bytes into a live OMP row. */
+export async function migrateLegacyStore(credentials: MigrationCredentials): Promise<void> {
+  if (!(await readRawAuthFile()).legacy) return;
+  await withAuthLock(async () => {
+    const raw = await readRawAuthFile();
+    if (!raw.legacy) return;
+    await credentials.reload();
+    const disabled = await credentials.listDisabled(PLAN_PROVIDER_ID);
+    for (const legacy of dedupeLegacyAccounts(raw.legacyAccounts)) {
+      const accountId = accountIdOf(legacy.sub, legacy.clientId);
+      const existing = credentials.list(PLAN_PROVIDER_ID).find(({ credential }) => {
+        if (credential.type !== "oauth") return false;
+        if (credential.accountId === accountId) return true;
+        const registration = registrationOf(credential);
+        return registration?.sub === legacy.sub && registration.clientId === legacy.clientId;
+      })?.credential;
+
+      if (existing?.type === "oauth") {
+        const current: OAuthCredential & { sub?: string; clientId?: string } = existing;
+        if (current.refresh === REMOTE_REFRESH_SENTINEL || (current.sub && current.clientId)) continue;
+        const updated = { ...current, sub: current.sub || legacy.sub, clientId: current.clientId || legacy.clientId };
+        await credentials.upsert(PLAN_PROVIDER_ID, updated);
+        continue;
+      }
+
+      if (legacy.signedOutAt !== undefined || legacy.needsReauth || !legacy.refreshToken ||
+          legacy.refreshToken === REMOTE_REFRESH_SENTINEL) continue;
+      const deleted = disabled.some(row => row.type === "oauth" && (row.accountId
+        ? row.accountId === accountId
+        : !!legacy.email && row.email?.toLowerCase() === legacy.email.toLowerCase()));
+      if (deleted) continue;
+      const credential: PlanCredential & { type: "oauth" } = {
+        type: "oauth",
+        sub: legacy.sub,
+        clientId: legacy.clientId,
+        accountId,
+        email: legacy.email,
+        scope: legacy.scope ?? "",
+        planUsageEnabled: legacy.planUsageEnabled,
+        access: legacy.accessToken ?? "",
+        refresh: legacy.refreshToken,
+        expires: legacy.expiresAt,
+      };
+      await credentials.upsert(PLAN_PROVIDER_ID, credential);
+    }
+    // A failed upsert leaves v1 intact; retry sees previously imported rows above.
+    await writeStoreAtomicInternal(raw.store, true);
   });
 }

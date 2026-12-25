@@ -58,8 +58,8 @@ export function redactSecrets(text: string, options: RedactSecretsOptions = {}):
     .replace(/\bBearer\s+[^\s"']+/gi, "Bearer [redacted]")
     .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[redacted-jwt]")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|oaiapp_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
-    .replace(/\b(access_token|refresh_token|id_token|client_secret|code)=([^&\s"']+)/gi, "$1=[redacted]")
-    .replace(/"(access_token|refresh_token|id_token|client_secret|code)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
+    .replace(/\b(access_token|refresh_token|id_token(?:_hint)?|client_secret|code|token)=([^&\s"']+)/gi, "$1=[redacted]")
+    .replace(/"(access_token|refresh_token|id_token(?:_hint)?|client_secret|code|token|access|refresh|idToken)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
     .replace(/\b[A-Za-z0-9_-]{40,}\b/g, "[redacted]");
 }
 

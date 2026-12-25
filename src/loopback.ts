@@ -4,6 +4,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { redactSecrets } from "./errors.js";
 import {
   SiwcAuthError,
   isSafeClientId,
@@ -127,14 +128,15 @@ export async function startLoopbackServer(options: LoopbackOptions): Promise<Loo
     }
     const errorCode = params.get("error");
     if (errorCode) {
-      const description = params.get("error_description") ?? "";
-      const detail = description ? `${errorCode}: ${description}` : errorCode;
+      const description = redactSecrets(params.get("error_description") ?? "");
+      const code = redactSecrets(errorCode);
+      const detail = description ? `${code}: ${description}` : code;
       sendHtml(
         res,
         400,
         renderPage("Sign-in cancelled", description || "The ChatGPT sign-in was cancelled or denied. You can close this tab.", false),
       );
-      settleReject(new SiwcAuthError(errorCode, `ChatGPT sign-in failed: ${detail}`, { status: 400, error: errorCode, errorDescription: description }));
+      settleReject(new SiwcAuthError(code, `ChatGPT sign-in failed: ${detail}`, { status: 400, error: code, errorDescription: description }));
       return;
     }
     const code = params.get("code") ?? "";

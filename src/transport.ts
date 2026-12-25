@@ -17,6 +17,7 @@ const UNSUPPORTED_RESPONSE_FIELDS = [
   "truncation",
   "user",
   "previous_response_id",
+  "conversation",
 ] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
