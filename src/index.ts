@@ -124,8 +124,19 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
     let lastClassification: ClassifiedError | undefined;
 
     const baseOptions = options as unknown as NativeStreamOptions;
+    const sessionId = typeof baseOptions.sessionId === "string" && baseOptions.sessionId.trim()
+      ? baseOptions.sessionId.trim()
+      : undefined;
+    const rawAffinity =
+      typeof baseOptions.cacheAffinitySessionId === "string" && baseOptions.cacheAffinitySessionId.trim()
+        ? baseOptions.cacheAffinitySessionId.trim()
+        : typeof baseOptions.parentSessionId === "string" && baseOptions.parentSessionId.trim()
+          ? baseOptions.parentSessionId.trim()
+          : undefined;
     const planFetch = createPlanFetch({
       fetch: baseOptions.fetch ?? fetch,
+      sessionId,
+      affinitySessionId: rawAffinity,
       onFailure: classified => {
         lastClassification = classified;
       },
@@ -134,6 +145,7 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
     const nativeModel: NativeStreamModel = {
       ...(model as unknown as NativeStreamModel),
       api: "openai-responses",
+      providerType: "openai",
       baseUrl: PLAN_BASE_URL,
       preferWebsockets: false,
       remoteCompaction: { enabled: false },
@@ -231,6 +243,7 @@ export function createChatGptPlanStream(nativeStream: typeof streamOpenAIRespons
 export function createProviderConfig() {
   return {
     name: "ChatGPT",
+    type: "openai",
     api: "openai-responses",
     baseUrl: PLAN_BASE_URL,
     headers: {} as Record<string, string>,
@@ -246,7 +259,7 @@ export function createProviderConfig() {
       // OMP supplies the whole catalog but only the first account. Never project
       // that account's scope or token onto models shared by its siblings.
       modifyModels: (models: Model[]) => models.map(model => model.provider === PROVIDER_ID
-        ? { ...model, baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false } }
+        ? { ...model, providerType: "openai", baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false } }
         : model),
       getApiKey: (credentials: CredentialLike): string => {
         assertPlanUsageEnabled(credentials);

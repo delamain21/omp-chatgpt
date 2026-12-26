@@ -70,7 +70,8 @@ import {
   safeDiscoveryError,
   type PlanModelConfig,
 } from "../src/models.js";
-import { createPlanFetch, sanitizeResponsesPayload } from "../src/transport.js";
+import { clearTurnStateCache, createPlanFetch, sanitizeResponsesPayload } from "../src/transport.js";
+import { createProviderConfig } from "../src/index.js";
 
 // ---------------------------------------------------------------------------
 // Environment isolation
@@ -2153,12 +2154,13 @@ describe("errors and transport safety", () => {
     }
   });
 
-  test("payload sanitizer strips unsupported fields, enforces store:false/stream:true, and moves system input to instructions", () => {
+  test("payload sanitizer strips unsupported fields, enforces store:false/stream:true, and moves instructions/system input to leading developer items", () => {
     const payload = {
-      model: "gpt-5.2",
+      model: "gpt-6.3-astra",
       instructions: "base instructions",
       input: [
         { role: "system", content: "system rule" },
+        { type: "configuration_update", reasoning: { effort: "high" } },
         { role: "user", content: "hello" },
       ],
       stream: false,
@@ -2171,6 +2173,8 @@ describe("errors and transport safety", () => {
       user: "user-1",
       previous_response_id: "resp_prev",
       conversation: { id: "conv_previous_account" },
+      prompt_cache_retention: "24h",
+      prompt_cache_key: "pc_session_1",
       keep_me: "yes",
     };
     const sanitized = sanitizeResponsesPayload(payload) as Record<string, unknown>;
@@ -2185,12 +2189,69 @@ describe("errors and transport safety", () => {
       "user",
       "previous_response_id",
       "conversation",
+      "prompt_cache_retention",
+      "instructions",
     ]) {
       expect(Object.hasOwn(sanitized, field)).toBe(false);
     }
-    expect(sanitized.instructions).toBe("base instructions\n\nsystem rule");
-    expect(sanitized.input).toEqual([{ role: "user", content: "hello" }]);
+    expect(sanitized.input).toEqual([
+      { role: "developer", content: "base instructions" },
+      { role: "developer", content: "system rule" },
+      { role: "user", content: "hello" },
+    ]);
+    expect(sanitized.prompt_cache_key).toBe("pc_session_1");
     expect(sanitized.keep_me).toBe("yes");
+  });
+
+  test("provider config declares type=openai and plan fetch sends session-id/thread-id and echoes x-codex-turn-state per credential", async () => {
+    clearTurnStateCache();
+    const config = createProviderConfig();
+    expect(config.type).toBe("openai");
+    const modified = config.oauth.modifyModels([
+      { id: "gpt-6.3-astra", provider: PLAN_PROVIDER_ID, api: "openai-responses" } as never,
+    ]);
+    expect((modified[0] as unknown as Record<string, unknown>).providerType).toBe("openai");
+
+    const seenHeaders: Array<Record<string, string | null>> = [];
+    const upstreamFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      seenHeaders.push({
+        sessionId: h.get("session-id"),
+        threadId: h.get("thread-id"),
+        turnState: h.get("x-codex-turn-state"),
+      });
+      return new Response("ok", {
+        status: 200,
+        headers: { "x-codex-turn-state": "ts-token-1" },
+      });
+    }) as unknown as typeof fetch;
+
+    const fetch1 = createPlanFetch({ fetch: upstreamFetch, sessionId: "sess-child", affinitySessionId: "sess-parent" });
+    await fetch1("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer acct-1" },
+      body: "{}",
+    });
+    const fetch2 = createPlanFetch({ fetch: upstreamFetch, sessionId: "sess-child", affinitySessionId: "sess-parent" });
+    await fetch2("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer acct-1" },
+      body: "{}",
+    });
+    // Different credential must not inherit prior account's x-codex-turn-state.
+    const fetch3 = createPlanFetch({ fetch: upstreamFetch, sessionId: "sess-child", affinitySessionId: "sess-parent" });
+    await fetch3("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer acct-2" },
+      body: "{}",
+    });
+
+    expect(seenHeaders).toEqual([
+      { sessionId: "sess-parent", threadId: "sess-child", turnState: null },
+      { sessionId: "sess-parent", threadId: "sess-child", turnState: "ts-token-1" },
+      { sessionId: "sess-parent", threadId: "sess-child", turnState: null },
+    ]);
+    clearTurnStateCache();
   });
 
   test("plan fetch retries subscription_unavailable with bounded backoff and rewrites pre-stream errors", async () => {
@@ -2570,7 +2631,7 @@ describe("extension entrypoint", () => {
     const projected = oauth.modifyModels([other, plan], { planUsageEnabled: false });
     expect(projected[0]).toBe(other);
     expect(projected[1]).toEqual({
-      ...plan, baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false },
+      ...plan, providerType: "openai", baseUrl: PLAN_BASE_URL, preferWebsockets: false, remoteCompaction: { enabled: false },
     });
     expect(projected.length).toBe(2);
     // Headless trial registration has neither session hooks nor command UI.
@@ -2626,8 +2687,10 @@ describe("extension entrypoint", () => {
       model: "gpt-5.2",
       store: false,
       stream: true,
-      instructions: "sys",
-      input: [{ role: "user", content: "hi" }],
+      input: [
+        { role: "developer", content: "sys" },
+        { role: "user", content: "hi" },
+      ],
     });
 
     // Mid-stream failure: native reports a generic error, SSE event carries subscription_sharing code.

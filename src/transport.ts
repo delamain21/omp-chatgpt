@@ -1,12 +1,17 @@
 /**
  * Transport safety for ChatGPT requests:
- * - strips Responses fields unsupported by the SIWC plan route,
+ * - strips Responses fields unsupported by the SIWC plan route (including `prompt_cache_retention`)
+ *   and `configuration_update` input items,
  * - enforces store:false and stream:true,
- * - moves system-role input items into instructions,
+ * - moves top-level `instructions` and `role: "system"` input items into leading `role: "developer"`
+ *   items in `input` so GPT-6.2+/6.3 prompt caching hits,
+ * - ensures hyphenated `session-id` / `thread-id` affinity headers and echoes `x-codex-turn-state`
+ *   per (session, credential) across same-session continuations,
  * - rewrites pre-stream error bodies with classified, actionable messages,
  * - retries subscription_unavailable responses with bounded backoff.
  */
 
+import { createHash } from "node:crypto";
 import {
   classifyHttpFailure,
   DIAGNOSTIC_RESPONSE_HEADERS,
@@ -24,7 +29,31 @@ const UNSUPPORTED_RESPONSE_FIELDS = [
   "user",
   "previous_response_id",
   "conversation",
+  "prompt_cache_retention",
 ] as const;
+
+const MAX_TURN_STATE_ENTRIES = 64;
+const turnStateBySession = new Map<string, string>();
+
+export function clearTurnStateCache(): void {
+  turnStateBySession.clear();
+}
+
+function turnStateCacheKey(sessionId: string, authorization: string | null): string {
+  const authHash = authorization
+    ? createHash("sha256").update(authorization).digest("hex").slice(0, 16)
+    : "anon";
+  return `${sessionId}\0${authHash}`;
+}
+
+function setTurnState(key: string, value: string): void {
+  turnStateBySession.delete(key);
+  turnStateBySession.set(key, value);
+  if (turnStateBySession.size > MAX_TURN_STATE_ENTRIES) {
+    const oldest = turnStateBySession.keys().next().value;
+    if (oldest !== undefined) turnStateBySession.delete(oldest);
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -32,23 +61,11 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const item of content) {
-    const rec = asRecord(item);
-    if (!rec) continue;
-    if ((rec.type === "text" || rec.type === "input_text" || rec.type === undefined) && typeof rec.text === "string") {
-      parts.push(rec.text);
-    }
-  }
-  return parts.join("\n");
-}
-
 /**
- * Sanitize a Responses API request body for the ChatGPT plan route. Also
- * moves any system-role items out of `input` and into `instructions`.
+ * Sanitize a Responses API request body for the ChatGPT plan route.
+ * Moves top-level `instructions` and any `role: "system"` input items into
+ * leading `role: "developer"` input items so GPT-6.2+/6.3 caches the prefix,
+ * and strips `configuration_update` items rejected by SIWC.
  */
 export function sanitizeResponsesPayload(payload: unknown): unknown {
   const rec = asRecord(payload);
@@ -60,28 +77,31 @@ export function sanitizeResponsesPayload(payload: unknown): unknown {
   body.store = false;
   body.stream = true;
 
+  const rawInstructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
+  delete body.instructions;
+
   if (Array.isArray(rec.input)) {
-    const extracted: string[] = [];
-    const kept: unknown[] = [];
-    let changed = false;
+    const nextInput: unknown[] = [];
+    if (rawInstructions.length > 0) {
+      nextInput.push({ role: "developer", content: rawInstructions });
+    }
     for (const item of rec.input) {
       const itemRec = asRecord(item);
+      if (itemRec && itemRec.type === "configuration_update") {
+        continue;
+      }
       if (itemRec && itemRec.role === "system") {
-        changed = true;
-        const text = contentText(itemRec.content);
-        if (text) extracted.push(text);
+        nextInput.push({ ...itemRec, role: "developer" });
       } else {
-        kept.push(item);
+        nextInput.push(item);
       }
     }
-    if (changed) {
-      body.input = kept;
-      if (extracted.length > 0) {
-        const existing = typeof body.instructions === "string" ? body.instructions : "";
-        const addition = extracted.join("\n\n");
-        body.instructions = existing ? `${existing}\n\n${addition}` : addition;
-      }
-    }
+    body.input = nextInput;
+  } else if (typeof rec.input === "string" && rawInstructions.length > 0) {
+    body.input = [
+      { role: "developer", content: rawInstructions },
+      { role: "user", content: rec.input },
+    ];
   }
   return body;
 }
@@ -91,6 +111,10 @@ export interface PlanFetchOptions {
   maxRetries?: number;
   backoffMs?: number[];
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Conversation session ID used as fallback for `session-id` / `thread-id` headers. */
+  sessionId?: string;
+  /** Prompt-cache affinity session ID (e.g. parent session on forks); wins over `sessionId` for `session-id`. */
+  affinitySessionId?: string;
   /** Observe the final classified non-2xx failure for the stream wrapper. */
   onFailure?: (failure: ClassifiedError) => void;
 }
@@ -149,6 +173,8 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
   const maxRetries = Math.max(0, Math.min(options.maxRetries ?? 2, 3));
   const backoff = options.backoffMs && options.backoffMs.length > 0 ? options.backoffMs : UNAVAILABLE_BACKOFF_MS;
   const sleep = options.sleep ?? defaultSleep;
+  const fallbackSessionId = options.sessionId?.trim() || undefined;
+  const fallbackAffinityId = options.affinitySessionId?.trim() || undefined;
 
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     let attempt = 0;
@@ -162,11 +188,47 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
         ? requestReplayable
         : isReplayableBody(init?.body);
     const useClonedRequest = requestInput !== undefined && !hasInitBody && requestReplayable;
+
+    const mergedHeaders = new Headers(requestInput?.headers);
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        mergedHeaders.set(key, value);
+      });
+    }
+    let headersChanged = false;
+    const existingSessionId = mergedHeaders.get("session-id")?.trim() || undefined;
+    const effectiveSessionId = existingSessionId ?? fallbackAffinityId ?? fallbackSessionId;
+    if (effectiveSessionId && !existingSessionId) {
+      mergedHeaders.set("session-id", effectiveSessionId);
+      headersChanged = true;
+    }
+    if (fallbackSessionId && !mergedHeaders.has("thread-id")) {
+      mergedHeaders.set("thread-id", fallbackSessionId);
+      headersChanged = true;
+    }
+    const turnStateKey = effectiveSessionId
+      ? turnStateCacheKey(effectiveSessionId, mergedHeaders.get("authorization"))
+      : undefined;
+    if (turnStateKey && !mergedHeaders.has("x-codex-turn-state")) {
+      const cachedTurnState = turnStateBySession.get(turnStateKey);
+      if (cachedTurnState) {
+        mergedHeaders.set("x-codex-turn-state", cachedTurnState);
+        headersChanged = true;
+      }
+    }
+    const attemptInit = headersChanged ? { ...init, headers: mergedHeaders } : init;
+
     for (;;) {
       throwIfAborted(signal);
       const attemptInput = useClonedRequest ? requestInput.clone() : input;
-      const response = await baseFetch(attemptInput, init);
-      if (response.ok) return response;
+      const response = await baseFetch(attemptInput, attemptInit);
+      if (response.ok) {
+        if (turnStateKey) {
+          const nextTurnState = response.headers.get("x-codex-turn-state")?.trim();
+          if (nextTurnState) setTurnState(turnStateKey, nextTurnState);
+        }
+        return response;
+      }
 
       let text = "";
       try {
@@ -182,6 +244,13 @@ export function createPlanFetch(options: PlanFetchOptions = {}): typeof fetch {
         await sleep(delay, signal);
         throwIfAborted(signal);
         continue;
+      }
+
+      if (
+        turnStateKey &&
+        (classified.kind === "subscription_usage_limit" || response.status === 401 || response.status === 403)
+      ) {
+        turnStateBySession.delete(turnStateKey);
       }
 
       options.onFailure?.(classified);
